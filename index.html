@@ -423,7 +423,61 @@ function useSwipeToClose(onClose, fromButtons) {
     setSwiping(false);
     setSwipeX(0);
   }
+  const ptrRef = useRef(null);
+  function ptrPoint(e) {
+    return { clientX: e.clientX, clientY: e.clientY };
+  }
+  function endPtr() {
+    window.removeEventListener("pointermove", onPtrMove);
+    window.removeEventListener("pointerup", onPtrUp);
+    window.removeEventListener("pointercancel", onPtrCancel);
+    document.body.style.userSelect = "";
+    ptrRef.current = null;
+  }
+  function onPtrMove(e) {
+    if (!ptrRef.current || e.pointerId !== ptrRef.current.id) return;
+    handleSwipeMove({ touches: [ptrPoint(e)], preventDefault: () => e.preventDefault() });
+    if (!swipeStateRef.current.tracking) endPtr();
+  }
+  function onPtrUp(e) {
+    if (!ptrRef.current || e.pointerId !== ptrRef.current.id) return;
+    const committed = swipeStateRef.current.committed;
+    endPtr();
+    if (committed) {
+      const swallow = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+      };
+      window.addEventListener("click", swallow, { capture: true, once: true });
+      setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
+    }
+    handleSwipeEnd({ changedTouches: [ptrPoint(e)] });
+  }
+  function onPtrCancel(e) {
+    if (!ptrRef.current || e.pointerId !== ptrRef.current.id) return;
+    endPtr();
+    handleSwipeCancel();
+  }
   function handleSwipeStart(e) {
+    const native = e.nativeEvent || e;
+    if (native._swipeClaimed) return;
+    const claim = () => {
+      if (swipeStateRef.current.tracking) native._swipeClaimed = true;
+    };
+    if (e.pointerType !== void 0) {
+      if (e.pointerType === "touch" || e.button !== 0 || ptrRef.current) return;
+      const before = swipeStateRef.current.tracking;
+      handleSwipeStart({ target: e.target, touches: [ptrPoint(e)] });
+      if (before || !swipeStateRef.current.tracking) return;
+      endSwipeTracking();
+      ptrRef.current = { id: e.pointerId };
+      document.body.style.userSelect = "none";
+      window.addEventListener("pointermove", onPtrMove);
+      window.addEventListener("pointerup", onPtrUp);
+      window.addEventListener("pointercancel", onPtrCancel);
+      claim();
+      return;
+    }
     const target = e.target;
     if (target.closest && target.closest("[data-swipe-ignore]")) return;
     const tag = target.tagName;
@@ -432,6 +486,7 @@ function useSwipeToClose(onClose, fromButtons) {
     if (!touch) return;
     if (touch.clientX > 30) return;
     swipeStateRef.current = { tracking: true, startX: touch.clientX, startY: touch.clientY, committed: false };
+    claim();
     setSwiping(true);
     window.addEventListener("touchmove", handleSwipeMove, { passive: false });
     window.addEventListener("touchend", handleSwipeEnd);
@@ -443,6 +498,7 @@ function useSwipeBackPopup(onClose) {
   const { swipeX, swiping, handleSwipeStart } = useSwipeToClose(onClose, true);
   return {
     onTouchStart: handleSwipeStart,
+    onPointerDown: handleSwipeStart,
     card: { transform: swipeX ? "translateX(" + swipeX + "px)" : void 0, transition: swiping ? "none" : "transform 0.25s ease" }
   };
 }
@@ -689,6 +745,7 @@ function saveSetlistMode(mode) {
 const RELOAD_SNAPSHOT_KEY = storageKey(LEGACY_RELOAD_SNAPSHOT_KEY, storageChannel());
 const RELOAD_SNAPSHOT_MAX_AGE_MS = 6e4;
 const PENDING_EDITS_KEY = storageKey(LEGACY_PENDING_EDITS_KEY, storageChannel());
+const AUTO_DRIVE_SCAN_KEY = storageKey("bandSetlist_lastAutoDriveScan", storageChannel());
 const PENDING_EDITS_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
 const RETRY_DELAY_MS = 3e3;
 const RETRY_MAX_DELAY_MS = 3e4;
@@ -700,7 +757,7 @@ function nextRetryDelay(attempt) {
   const base = Math.min(RETRY_DELAY_MS * Math.pow(2, n), RETRY_MAX_DELAY_MS);
   return base + Math.floor(Math.random() * 2e3);
 }
-const APP_VERSION = "2.1.0.1";
+const APP_VERSION = "2.1.0.2";
 var _realtimeStatus = "not configured";
 function readRecoverablePatches(raw, now) {
   try {
@@ -969,6 +1026,7 @@ async function saveSongPatchToSupabase(patch, viewerName, opts) {
       if (oldRow && SONG_LIST_FIELDS.indexOf(k) !== -1 && Object.prototype.hasOwnProperty.call(bases, k)) {
         var theirs = SUPABASE_SONG_COLUMNS.has(k) ? oldRow[k] : (oldRow.customFields || {})[k];
         var m = mergeListThreeWay(bases[k], val, theirs);
+        if (k === "recording") m = dedupeDriveLinks(m);
         if (!sameList(m, val)) merged[k] = m;
         val = m;
       }
@@ -989,7 +1047,10 @@ async function saveSongPatchToSupabase(patch, viewerName, opts) {
         }
         throw new Error(ins.error.message);
       }
-      logSongChanges(id, finalValues.title || null, viewerName, changedFields, {}, finalValues);
+      var filled = changedFields.filter(function(k) {
+        return !isBlankLogValue(finalValues[k]);
+      });
+      logSongChanges(id, finalValues.title || null, viewerName, filled, {}, finalValues);
       return { merged };
     }
     var q = client.from("songs").update(dbUpdate).eq("id", id);
@@ -1005,6 +1066,9 @@ async function saveSongPatchToSupabase(patch, viewerName, opts) {
     return { merged };
   }
   throw new Error("Song kept changing during save \u2014 will retry");
+}
+function isBlankLogValue(v) {
+  return v == null || v === "" || v === false || Array.isArray(v) && v.length === 0 || typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0;
 }
 function logSongChanges(id, songTitle, viewerName, fields, oldValues, newValues) {
   var changes = [];
@@ -1340,6 +1404,16 @@ function driveFileIdFromUrl(url) {
   const m = s.match(/\/file\/d\/([-\w]{20,})/) || s.match(/[?&]id=([-\w]{20,})/) || s.match(/^([-\w]{20,})$/);
   return m ? m[1] : "";
 }
+function dedupeDriveLinks(list) {
+  const seen = /* @__PURE__ */ new Set();
+  return (Array.isArray(list) ? list : []).filter(function(l) {
+    const fid = driveFileIdFromUrl(l && l.url);
+    if (!fid) return true;
+    if (seen.has(fid)) return false;
+    seen.add(fid);
+    return true;
+  });
+}
 const SONG_LIST_FIELDS = ["recording", "links", "arrangementRows", "alexTodos", "nickTodos", "calebTodos", "danTodos"];
 function listItemKey(item) {
   if (item && typeof item === "object") {
@@ -1483,6 +1557,7 @@ function addRecordingLinkOnce(recs, link) {
   })) return list;
   return list.concat([link]);
 }
+const AUTO_DRIVE_SCAN_EVERY = 10 * 60 * 1e3;
 function mergeDriveScanIntoRecordings(recs, toAdd, staleFileIds) {
   const list = Array.isArray(recs) ? recs : [];
   const stale = new Set(staleFileIds || []);
@@ -1700,7 +1775,7 @@ function UploadToast({ uploads, onRetry, onRetryNow, onDiscard, onSaveCopy }) {
         if (armed) onDiscard(focus.uploadId);
         else setArmDiscard(focus.uploadId);
       },
-      style: armed ? { ...btn, color: "var(--needs)", borderColor: "var(--needs)" } : btn
+      style: armed ? { ...btn, color: "var(--needs)", border: "1px solid var(--needs)" } : btn
     },
     armed ? "Tap again \u2014 discard" : "Discard"
   ), /* @__PURE__ */ React.createElement("button", { onClick: () => onSaveCopy(focus.uploadId), style: btn }, "Save copy"), /* @__PURE__ */ React.createElement("button", { onClick: () => onRetry(focus.uploadId), style: btnGold }, "Retry"))));
@@ -2541,6 +2616,7 @@ function App() {
         pruneChangeLog();
         setSongs(songsWithLocalEdits(data.songs));
         recoverHeldEdits(data.songs);
+        autoDriveScanSoon();
         purgeOldDeletedSongs(data.songs);
         setSectionOrder(data.sectionOrder);
         setSongOrder(data.songOrder);
@@ -2676,6 +2752,7 @@ function App() {
       }
       const songsWithPendingApplied = songsWithLocalEdits(data.songs);
       recoverHeldEdits(data.songs);
+      autoDriveScanSoon();
       const nextSetlists = Array.isArray(data.setlists) ? data.setlists : [];
       const nextDefaultId = data.defaultSetlistId && nextSetlists.some((sl) => sl.id === data.defaultSetlistId) ? data.defaultSetlistId : null;
       const changed = stableStringify(songsWithPendingApplied) !== stableStringify(allSongs) || stableStringify(data.sectionOrder) !== stableStringify(sectionOrder) || stableStringify(data.songOrder) !== stableStringify(songOrder) || stableStringify(nextSetlists) !== stableStringify(setlists) || nextDefaultId !== defaultSetlistId || stableStringify(data.sectionDefs) !== stableStringify(sectionDefs) || stableStringify(data.views) !== stableStringify(views);
@@ -2720,6 +2797,65 @@ function App() {
     refreshingRef.current = false;
     setRefreshing(false);
     if (isManual) setManualRefreshing(false);
+  }
+  const driveScanBusyRef = useRef(false);
+  async function runDriveScan(quiet) {
+    if (quiet) {
+      if (driveScanBusyRef.current) return;
+      let last = 0;
+      try {
+        last = Number(localStorage.getItem(AUTO_DRIVE_SCAN_KEY)) || 0;
+      } catch (e) {
+      }
+      if (Date.now() - last < AUTO_DRIVE_SCAN_EVERY) return;
+      try {
+        localStorage.setItem(AUTO_DRIVE_SCAN_KEY, String(Date.now()));
+      } catch (e) {
+      }
+    }
+    driveScanBusyRef.current = true;
+    let scanResult;
+    try {
+      scanResult = await scanDriveLinksRemote(songsRef.current);
+    } catch (e) {
+      if (!quiet) alert("Drive scan problem:\n\n" + (e && e.message || e));
+      return;
+    } finally {
+      driveScanBusyRef.current = false;
+    }
+    if (scanResult && scanResult.error) {
+      if (!quiet) alert("Drive scan problem:\n\n" + scanResult.error);
+      return;
+    }
+    if (!(scanResult && scanResult.configured)) {
+      if (!quiet) alert("No Drive folder is saved yet \u2014 open Drive folder settings and save the folder link again.");
+      return;
+    }
+    const review = {
+      duplicates: scanResult.duplicates || [],
+      ambiguous: scanResult.ambiguous || [],
+      unmatched: scanResult.unmatched || [],
+      applied: scanResult.applied || 0,
+      alreadyLinked: scanResult.alreadyLinked || 0,
+      staleRemoved: scanResult.staleRemoved || 0
+    };
+    if (!quiet || !showDriveReviewRef.current) setDriveReview(review);
+    if (scanResult.toAdd || scanResult.staleFileIds) {
+      (songsRef.current || []).forEach((s) => {
+        const recs = s.recording || [];
+        const next = mergeDriveScanIntoRecordings(recs, (scanResult.toAdd || {})[s.id], scanResult.staleFileIds);
+        if (next !== recs) updateSong(s.id, { recording: next });
+      });
+    } else if (!quiet) {
+      refreshAllData(false);
+    }
+  }
+  const showDriveReviewRef = useRef(false);
+  showDriveReviewRef.current = showDriveReviewScreen;
+  function autoDriveScanSoon() {
+    setTimeout(() => {
+      runDriveScan(true);
+    }, 3e3);
   }
   function handleManualRefresh() {
     saveReloadSnapshot();
@@ -3734,34 +3870,7 @@ function App() {
       })),
       onClose: () => setShowDriveReviewScreen(false),
       onOpenFolderSettings: () => setShowDriveFolderSettings(true),
-      onScan: async () => {
-        const scanResult = await scanDriveLinksRemote(songsRef.current);
-        if (scanResult && scanResult.error) {
-          alert("Drive scan problem:\n\n" + scanResult.error);
-          return;
-        }
-        if (scanResult && scanResult.configured) {
-          setDriveReview({
-            duplicates: scanResult.duplicates || [],
-            ambiguous: scanResult.ambiguous || [],
-            unmatched: scanResult.unmatched || [],
-            applied: scanResult.applied || 0,
-            alreadyLinked: scanResult.alreadyLinked || 0,
-            staleRemoved: scanResult.staleRemoved || 0
-          });
-          if (scanResult.toAdd || scanResult.staleFileIds) {
-            (songsRef.current || []).forEach((s) => {
-              const recs = s.recording || [];
-              const next = mergeDriveScanIntoRecordings(recs, (scanResult.toAdd || {})[s.id], scanResult.staleFileIds);
-              if (next !== recs) updateSong(s.id, { recording: next });
-            });
-          } else {
-            refreshAllData(false);
-          }
-        } else {
-          alert("No Drive folder is saved yet \u2014 open Drive folder settings and save the folder link again.");
-        }
-      }
+      onScan: () => runDriveScan(false)
     }
   ), showDriveFolderSettings && /* @__PURE__ */ React.createElement(
     DriveFolderSettingsScreen,
@@ -4570,14 +4679,14 @@ function ShareSetlistSheet({ show, dateIso, sets, onCopy, onNotice, onClose }) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1e4);
   }
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 400, maxHeight: "100%", overflowY: "auto", ...swipe.card }, onClick: (e) => e.stopPropagation(), "data-share-setlist": "" }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Share setlist"), /* @__PURE__ */ React.createElement("div", { style: styles.printPreviewRow, "data-print-preview": "" }, previews.length ? previews.map((u, i) => /* @__PURE__ */ React.createElement("img", { key: u, src: u, alt: "Page " + (i + 1), style: { ...styles.printPreviewPage, opacity: pdf ? 1 : 0.4 } })) : /* @__PURE__ */ React.createElement("div", { style: { ...styles.printPreviewPage, background: "var(--surface-raised)" } })), /* @__PURE__ */ React.createElement("div", { style: styles.printPreviewNote }, previews.length === 1 ? "1 page" : previews.length + " pages"), /* @__PURE__ */ React.createElement("div", { style: { ...styles.slFieldLabel, marginTop: 10 } }, "Include"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } }, COPY_FORMATS.map((f) => /* @__PURE__ */ React.createElement("button", { key: f.id, onClick: () => setFmtId(f.id), style: { ...styles.copyFormatBtn, padding: "10px 10px", ...f.id === fmtId ? styles.copyFormatOn : null }, "aria-pressed": f.id === fmtId }, f.label))), /* @__PURE__ */ React.createElement("button", { role: "switch", "aria-checked": numbers, onClick: () => setNumbers(!numbers), style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, "data-song-numbers": "" }, /* @__PURE__ */ React.createElement("span", null, "Song numbers"), /* @__PURE__ */ React.createElement("span", { style: { ...styles.printSwitch, background: numbers ? "var(--gold)" : "var(--line)" } }, /* @__PURE__ */ React.createElement("span", { style: { ...styles.printSwitchKnob, transform: numbers ? "translateX(18px)" : "none" } }))), filled.length > 1 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { ...styles.slFieldLabel, marginTop: 14 } }, "Pages"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6 } }, [[1, "One set per page"], [2, "2 sets per page"]].map(([n, label]) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setPerPage(n), style: { ...styles.copyFormatBtn, textAlign: "center", padding: "12px 6px", ...n === perPage ? styles.copyFormatOn : null }, "aria-pressed": n === perPage }, label)))), /* @__PURE__ */ React.createElement("button", { style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, onClick: () => setMarginsOpen(!marginsOpen), "aria-expanded": marginsOpen, "data-margins": "" }, /* @__PURE__ */ React.createElement("span", null, "Margins"), /* @__PURE__ */ React.createElement(Icon, { name: marginsOpen ? "chevronDown" : "chevronRight", size: 18 })), marginsOpen && /* @__PURE__ */ React.createElement("div", { style: styles.printMargins }, [["y", "Top & bottom", 4 * 24], ["x", "Sides", 8 * 24]].map(([k, label, max]) => /* @__PURE__ */ React.createElement("div", { key: k, style: styles.printMarginRow }, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement("span", { style: styles.wsCount }, /* @__PURE__ */ React.createElement("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] <= 24, onClick: () => setMargin({ ...margin, [k]: Math.max(24, margin[k] - 24) }), "aria-label": "Smaller " + label.toLowerCase() + " margin" }, "\u2212"), /* @__PURE__ */ React.createElement("span", { style: styles.printMarginValue, "data-margin": k }, margin[k] / 96, " in"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] >= max, onClick: () => setMargin({ ...margin, [k]: Math.min(max, margin[k] + 24) }), "aria-label": "Bigger " + label.toLowerCase() + " margin" }, "+"))))), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalConfirm, width: "100%", marginTop: 16, opacity: pdf && pdf !== "error" ? 1 : 0.5 }, disabled: !pdf || pdf === "error", onClick: sharePdf, "data-share-pdf": "" }, pdf === "error" ? "Couldn't make the PDF" : pdf ? "Share / Print PDF" : "Making the PDF\u2026"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, onClick: () => onCopy(text()) }, "Copy as text"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8 }, onClick: onClose }, "Close")));
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 400, maxHeight: "100%", overflowY: "auto", ...swipe.card }, onClick: (e) => e.stopPropagation(), "data-share-setlist": "" }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Share setlist"), /* @__PURE__ */ React.createElement("div", { style: styles.printPreviewRow, "data-print-preview": "" }, previews.length ? previews.map((u, i) => /* @__PURE__ */ React.createElement("img", { key: u, src: u, alt: "Page " + (i + 1), style: { ...styles.printPreviewPage, opacity: pdf ? 1 : 0.4 } })) : /* @__PURE__ */ React.createElement("div", { style: { ...styles.printPreviewPage, background: "var(--surface-raised)" } })), /* @__PURE__ */ React.createElement("div", { style: styles.printPreviewNote }, previews.length === 1 ? "1 page" : previews.length + " pages"), /* @__PURE__ */ React.createElement("div", { style: { ...styles.slFieldLabel, marginTop: 10 } }, "Include"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } }, COPY_FORMATS.map((f) => /* @__PURE__ */ React.createElement("button", { key: f.id, onClick: () => setFmtId(f.id), style: { ...styles.copyFormatBtn, padding: "10px 10px", ...f.id === fmtId ? styles.copyFormatOn : null }, "aria-pressed": f.id === fmtId }, f.label))), /* @__PURE__ */ React.createElement("button", { role: "switch", "aria-checked": numbers, onClick: () => setNumbers(!numbers), style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, "data-song-numbers": "" }, /* @__PURE__ */ React.createElement("span", null, "Song numbers"), /* @__PURE__ */ React.createElement("span", { style: { ...styles.printSwitch, background: numbers ? "var(--gold)" : "var(--line)" } }, /* @__PURE__ */ React.createElement("span", { style: { ...styles.printSwitchKnob, transform: numbers ? "translateX(18px)" : "none" } }))), filled.length > 1 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { ...styles.slFieldLabel, marginTop: 14 } }, "Pages"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6 } }, [[1, "One set per page"], [2, "2 sets per page"]].map(([n, label]) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setPerPage(n), style: { ...styles.copyFormatBtn, textAlign: "center", padding: "12px 6px", ...n === perPage ? styles.copyFormatOn : null }, "aria-pressed": n === perPage }, label)))), /* @__PURE__ */ React.createElement("button", { style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, onClick: () => setMarginsOpen(!marginsOpen), "aria-expanded": marginsOpen, "data-margins": "" }, /* @__PURE__ */ React.createElement("span", null, "Margins"), /* @__PURE__ */ React.createElement(Icon, { name: marginsOpen ? "chevronDown" : "chevronRight", size: 18 })), marginsOpen && /* @__PURE__ */ React.createElement("div", { style: styles.printMargins }, [["y", "Top & bottom", 4 * 24], ["x", "Sides", 8 * 24]].map(([k, label, max]) => /* @__PURE__ */ React.createElement("div", { key: k, style: styles.printMarginRow }, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement("span", { style: styles.wsCount }, /* @__PURE__ */ React.createElement("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] <= 24, onClick: () => setMargin({ ...margin, [k]: Math.max(24, margin[k] - 24) }), "aria-label": "Smaller " + label.toLowerCase() + " margin" }, "\u2212"), /* @__PURE__ */ React.createElement("span", { style: styles.printMarginValue, "data-margin": k }, margin[k] / 96, " in"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] >= max, onClick: () => setMargin({ ...margin, [k]: Math.min(max, margin[k] + 24) }), "aria-label": "Bigger " + label.toLowerCase() + " margin" }, "+"))))), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalConfirm, width: "100%", marginTop: 16, opacity: pdf && pdf !== "error" ? 1 : 0.5 }, disabled: !pdf || pdf === "error", onClick: sharePdf, "data-share-pdf": "" }, pdf === "error" ? "Couldn't make the PDF" : pdf ? "Share / Print PDF" : "Making the PDF\u2026"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, onClick: () => onCopy(text()) }, "Copy as text"), /* @__PURE__ */ React.createElement("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8 }, onClick: onClose }, "Close")));
 }
 function SetlistSwitchSheet({ setlists, activeId, defaultId, onPick, onSetDefault, onEditCurrent, onNew, onClose }) {
   const swipe = useSwipeBackPopup(onClose);
   const dated = setlists.filter((s) => s.date).sort((a, b) => String(a.date).localeCompare(String(b.date)));
   const undated = setlists.filter((s) => !s.date);
   const ordered = [...dated, ...undated];
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 360, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.slSheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.modalTitle }, "Switch Shows"), /* @__PURE__ */ React.createElement("button", { style: styles.slSheetNew, onClick: onNew }, "+ New Show")), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: "60vh", overflowY: "auto" } }, ordered.map((s) => {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 360, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.slSheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.modalTitle }, "Switch Shows"), /* @__PURE__ */ React.createElement("button", { style: styles.slSheetNew, onClick: onNew }, "+ New Show")), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: "60vh", overflowY: "auto" } }, ordered.map((s) => {
     const isCur = s.id === activeId;
     const isDefault = s.id === defaultId;
     const sub = [formatSetlistDate(s.date) || "no date", `${(s.sets || []).reduce((n, x) => n + (x.songIds || []).length, 0)} songs`].filter(Boolean).join(" \xB7 ");
@@ -5342,7 +5451,7 @@ function AddSongsSheet({ setName, songs, viewId, onAdd, onCreate, onClose }) {
   const swipe = useSwipeBackPopup(onClose);
   const [added, setAdded] = useState([]);
   const [list] = useState(() => songs.slice());
-  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-add-sheet": "", onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...styles.sheetTall, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.sheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, "Add to ", setName)), /* @__PURE__ */ React.createElement("div", { style: styles.sheetScroll }, /* @__PURE__ */ React.createElement("button", { style: styles.sheetCreateRow, onClick: () => onCreate(setName) }, /* @__PURE__ */ React.createElement(Icon, { name: "plus", size: 16, color: "var(--gold)" }), "Create new song"), list.map((s) => {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-add-sheet": "", onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...styles.sheetTall, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.sheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, "Add to ", setName)), /* @__PURE__ */ React.createElement("div", { style: styles.sheetScroll }, /* @__PURE__ */ React.createElement("button", { style: styles.sheetCreateRow, onClick: () => onCreate(setName) }, /* @__PURE__ */ React.createElement(Icon, { name: "plus", size: 16, color: "var(--gold)" }), "Create new song"), list.map((s) => {
     const done = added.includes(s.id);
     return /* @__PURE__ */ React.createElement("div", { key: s.id, style: styles.sheetSongRow }, /* @__PURE__ */ React.createElement("span", { style: { ...styles.dot, background: getDotColor(s, viewId) } }), /* @__PURE__ */ React.createElement(SongTitleAndFeatures, { song: s }), /* @__PURE__ */ React.createElement(
       "button",
@@ -5375,13 +5484,13 @@ function wsSwallowNextClick() {
 function wsFit(n, bodyH) {
   const U = UI_SCALE;
   const gap = (n > 16 ? 2 : 3) * U;
-  const rowH = n ? Math.max(14 * U, (bodyH - (n - 1) * gap) / n) : 40 * U;
+  const rowH = n ? Math.max(20 * U, (bodyH - (n - 1) * gap) / n) : 40 * U;
   let lc = 2;
   let fs = Math.min(18 * U, (rowH - 4 * U) / 2.16);
   if (fs >= 18 * U) lc = Math.max(2, Math.min(3, Math.floor((rowH - 4 * U) / (18 * U * 1.08))));
   if (fs < 12.5 * U) {
     lc = 1;
-    fs = Math.max(9.5 * U, Math.min(16 * U, (rowH - 4 * U) / 1.15));
+    fs = Math.max(12 * U, Math.min(16 * U, (rowH - 4 * U) / 1.15));
   }
   return { gap, rowH, fs, lc };
 }
@@ -5549,7 +5658,7 @@ function WholeShowGrid({ setNames, layouts, songsById, songs, viewId, topContent
     if (e.button > 0 || g.current) return;
     if (e.target.closest && e.target.closest("button, input")) return;
     const info = spotInfo(e.target);
-    const st = { pid: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, info, mode: null, timer: 0 };
+    const st = { pid: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, info, mode: null, timer: 0, target: e.target };
     g.current = st;
     try {
       gridRef.current.setPointerCapture(e.pointerId);
@@ -5633,6 +5742,13 @@ function WholeShowGrid({ setNames, layouts, songsById, songs, viewId, topContent
     const dx = st.x - st.x0, dy = st.y - st.y0;
     if (st.mode === "drag") {
       moveGhost(st);
+      const under = document.elementFromPoint(st.x, st.y);
+      const body = under && under.closest ? under.closest("[data-ws-body]") : null;
+      if (body && body.scrollHeight > body.clientHeight) {
+        const br = body.getBoundingClientRect();
+        if (st.y < br.top + 28 * U) body.scrollTop -= 12 * U;
+        else if (st.y > br.bottom - 28 * U) body.scrollTop += 12 * U;
+      }
       const t = dropAt(st);
       st.drop = t;
       setDrop((d) => d === t || d && t && d.set === t.set && d.index === t.index && !!d.fill === !!t.fill ? d : t);
@@ -5652,6 +5768,10 @@ function WholeShowGrid({ setNames, layouts, songsById, songs, viewId, topContent
     }
     if (st.mode === "held") {
       if (Math.hypot(dx, dy) >= 8 * U) startDrag(st);
+      return;
+    }
+    if (st.mode === "scroll") {
+      if (st.body) st.body.scrollTop = st.sc0 - (st.y - st.scY);
       return;
     }
     if (st.mode === "mark") {
@@ -5699,7 +5819,12 @@ function WholeShowGrid({ setNames, layouts, songsById, songs, viewId, topContent
         st.mode = "mark";
         if (live.current.openKey) setOpenKey(null);
       } else st.mode = "page";
-    } else st.mode = "scroll";
+    } else {
+      st.mode = "scroll";
+      st.body = st.target && st.target.closest ? st.target.closest("[data-ws-body]") : null;
+      st.scY = st.y;
+      st.sc0 = st.body ? st.body.scrollTop : 0;
+    }
   }
   function onPointerUp(e) {
     const st = g.current;
@@ -5787,14 +5912,18 @@ function WholeShowGrid({ setNames, layouts, songsById, songs, viewId, topContent
       onPointerDown,
       onPointerMove,
       onPointerUp,
-      onPointerCancel
+      onPointerCancel,
+      onWheel: (e) => {
+        const body = e.target.closest && e.target.closest("[data-ws-body]");
+        if (body) body.scrollTop += e.deltaY;
+      }
     },
     setNames.map((name) => {
       const L = layouts[name] || [];
       const filled = L.filter(Boolean).length;
       const fit = wsFit(L.length, box.h - HEAD - (L.length ? ADD_H + 3 * U : 0));
       const line = drag && drop && !drop.fill && drop.set === name ? drop.index : -1;
-      return /* @__PURE__ */ React.createElement("div", { key: name, style: { ...styles.wsCol, width: colW || "50%", flexBasis: colW || "50%" }, "data-ws-set": name }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.wsHead, height: HEAD } }, /* @__PURE__ */ React.createElement("span", { style: styles.wsHeadLabel }, name), /* @__PURE__ */ React.createElement("span", { style: styles.wsHeadCount }, filled, " ", filled === 1 ? "song" : "songs")), /* @__PURE__ */ React.createElement("div", { style: { ...styles.wsBody, gap: fit.gap } }, L.length === 0 && /* @__PURE__ */ React.createElement(WsSetup, { names: [name], compact: true, onSetup }), line !== -1 && /* @__PURE__ */ React.createElement("div", { "data-ws-dropline": "", style: { ...styles.wsDropLine, top: Math.max(0, line * (fit.rowH + fit.gap) - fit.gap / 2 - 1.5) } }), L.map((id, i) => {
+      return /* @__PURE__ */ React.createElement("div", { key: name, style: { ...styles.wsCol, width: colW || "50%", flexBasis: colW || "50%" }, "data-ws-set": name }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.wsHead, height: HEAD } }, /* @__PURE__ */ React.createElement("span", { style: styles.wsHeadLabel }, name), /* @__PURE__ */ React.createElement("span", { style: styles.wsHeadCount }, filled < L.length ? filled + " of " + L.length + " songs" : filled + (filled === 1 ? " song" : " songs"))), /* @__PURE__ */ React.createElement("div", { style: { ...styles.wsBody, gap: fit.gap }, "data-ws-body": "" }, L.length === 0 && /* @__PURE__ */ React.createElement(WsSetup, { names: [name], compact: true, onSetup }), line !== -1 && /* @__PURE__ */ React.createElement("div", { "data-ws-dropline": "", style: { ...styles.wsDropLine, top: Math.max(0, line * (fit.rowH + fit.gap) - fit.gap / 2 - 1.5) } }), L.map((id, i) => {
         const key = name + "|" + i;
         const s = id ? songsById[id] : null;
         const open = openKey === key;
@@ -5896,7 +6025,7 @@ function WholeShowSearchSheet({ target, layouts, setNames, songs, viewId, onPick
     if (nt) onTarget(nt);
     else onClose();
   }
-  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-ws-sheet": "", onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...styles.sheetTall, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheetHead, display: "flex", alignItems: "baseline", gap: 10 * UI_SCALE } }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, target.set, " \xB7 Song ", target.index + 1), /* @__PURE__ */ React.createElement("span", { style: styles.wsSheetSub }, empty, " empty in ", target.set)), /* @__PURE__ */ React.createElement("div", { style: styles.wsSearchBox }, /* @__PURE__ */ React.createElement(Icon, { name: "search", size: 17, color: "var(--dim)" }), /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-ws-sheet": "", onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...styles.sheetTall, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheetHead, display: "flex", alignItems: "baseline", gap: 10 * UI_SCALE } }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, target.set, " \xB7 Song ", target.index + 1), /* @__PURE__ */ React.createElement("span", { style: styles.wsSheetSub }, empty, " empty in ", target.set)), /* @__PURE__ */ React.createElement("div", { style: styles.wsSearchBox }, /* @__PURE__ */ React.createElement(Icon, { name: "search", size: 17, color: "var(--dim)" }), /* @__PURE__ */ React.createElement(
     "input",
     {
       "data-ws-search": "",
@@ -5922,7 +6051,7 @@ function SongActionSheet({ song, viewId, inShow, currentSet, setNames, onOpen, o
     onClose();
     fn();
   };
-  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-song-menu": "", onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.sheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, song.title || "Untitled")), /* @__PURE__ */ React.createElement("button", { style: styles.sheetItem, onClick: go(onOpen) }, "Open song"), /* @__PURE__ */ React.createElement("div", { style: styles.sheetColors }, DOT_COLORS.map((c) => {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.sheetShade, onClick: onClose, "data-song-menu": "", onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.sheet, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.sheetHead }, /* @__PURE__ */ React.createElement("span", { style: styles.sheetTitle }, song.title || "Untitled")), /* @__PURE__ */ React.createElement("button", { style: styles.sheetItem, onClick: go(onOpen) }, "Open song"), /* @__PURE__ */ React.createElement("div", { style: styles.sheetColors }, DOT_COLORS.map((c) => {
     const on = (cur || null) === c.value;
     return /* @__PURE__ */ React.createElement(
       "button",
@@ -6616,7 +6745,7 @@ function AddRecordingSheet({ songId, songTitle, onClose }) {
     });
     onClose();
   }
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Add audio"), /* @__PURE__ */ React.createElement("div", { style: styles.manualLinkFileName }, songTitle), /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Add audio"), /* @__PURE__ */ React.createElement("div", { style: styles.manualLinkFileName }, songTitle), /* @__PURE__ */ React.createElement(
     "input",
     {
       ref: inputRef,
@@ -6935,7 +7064,7 @@ function RecordSheet({ songId, songTitle, existingNames, onClose, onChooseFile }
         if (!blob || armClose) onClose();
         else setArmClose(true);
       },
-      style: { ...styles.modalCancel, width: "100%", flex: "none", marginTop: 12, ...armClose ? { color: "var(--needs)", borderColor: "rgba(217,112,74,0.5)" } : {} }
+      style: { ...styles.modalCancel, width: "100%", flex: "none", marginTop: 12, ...armClose ? { color: "var(--needs)", border: "1px solid rgba(217,112,74,0.5)" } : {} }
     },
     armClose ? "Tap again \u2014 discard recording" : blob ? "Discard & close" : "Close"
   )));
@@ -7119,7 +7248,7 @@ function ZoomControl({ onBeforeReload, onClose }) {
     if (onBeforeReload) onBeforeReload();
     forceFullReload();
   }
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Zoom"), /* @__PURE__ */ React.createElement("div", { style: styles.modalSubtitle }, "Adjust text and UI size for this device \u2014 drag left to fit more on screen, right to make it bigger. The app reloads to apply, and you'll land right back where you were."), /* @__PURE__ */ React.createElement("div", { style: styles.zoomSliderRow }, /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Zoom"), /* @__PURE__ */ React.createElement("div", { style: styles.modalSubtitle }, "Adjust text and UI size for this device \u2014 drag left to fit more on screen, right to make it bigger. The app reloads to apply, and you'll land right back where you were."), /* @__PURE__ */ React.createElement("div", { style: styles.zoomSliderRow }, /* @__PURE__ */ React.createElement(
     "input",
     {
       type: "range",
@@ -7150,7 +7279,7 @@ function TagPickerSheet({ songTags, knownTags, onToggle, onCreateTag, onClose })
     }
     setNewTag("");
   }
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 340, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Tags"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 2, marginTop: 8 } }, allTags.map((tag) => {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 340, ...swipe.card }, onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, "Tags"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 2, marginTop: 8 } }, allTags.map((tag) => {
     const active = songTags.includes(tag);
     return /* @__PURE__ */ React.createElement(
       "button",
@@ -7255,7 +7384,8 @@ function RecentlyDeletedScreen({ songs, onRestore, onClose }) {
         transition: swiping ? "none" : "transform 0.25s ease",
         boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
       },
-      onTouchStart: handleSwipeStart
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart
     },
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Back" }, /* @__PURE__ */ React.createElement(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenTitle }, "Recently deleted")),
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenBody }, /* @__PURE__ */ React.createElement("div", { style: styles.deletedIntro }, "Deleted songs stay here for ", DELETED_SONG_KEEP_DAYS, " days with all their notes, recordings and lyrics, then they're gone for good."), /* @__PURE__ */ React.createElement("div", { style: styles.deletedList }, sorted.map((s) => {
@@ -7289,7 +7419,8 @@ function DriveFolderSettingsScreen({ initialUrl, onSave, onClose }) {
         transition: swiping ? "none" : "transform 0.25s ease",
         boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
       },
-      onTouchStart: handleSwipeStart
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart
     },
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Back" }, /* @__PURE__ */ React.createElement(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenTitle }, "Drive folder settings")),
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenBody }, /* @__PURE__ */ React.createElement("div", { style: styles.driveFolderLabel }, "Recordings folder"), /* @__PURE__ */ React.createElement(
@@ -7417,7 +7548,8 @@ function DriveReviewScreen({ songs, onUpdateSong, duplicates, ambiguous, unmatch
         transition: swiping ? "none" : "transform 0.25s ease",
         boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
       },
-      onTouchStart: handleSwipeStart
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart
     },
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenTitle }, "Drive links"), /* @__PURE__ */ React.createElement("button", { onClick: onOpenFolderSettings, style: { ...styles.todoScreenBack, marginLeft: "auto" }, "aria-label": "Drive folder settings" }, /* @__PURE__ */ React.createElement(Icon, { name: "settings", size: 18, color: "var(--dim)" }))),
     /* @__PURE__ */ React.createElement("div", { style: styles.driveReviewBody }, /* @__PURE__ */ React.createElement("div", { style: styles.driveReviewScroll }, /* @__PURE__ */ React.createElement(
@@ -7671,7 +7803,8 @@ function AllSongsTodoScreen({ songs, personName, personField, onUpdateSong, onCl
         transition: swiping ? "none" : "transform 0.25s ease",
         boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
       },
-      onTouchStart: handleSwipeStart
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart
     },
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenTitle }, "My To-Dos")),
     /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenBody }, activeItems.map((it) => renderTodoRow(it, true)), activeItems.length === 0 && /* @__PURE__ */ React.createElement("div", { style: styles.todoScreenEmpty }, "Nothing here."), hiddenCount > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("button", { onClick: () => setShowCompleted((v) => !v), style: styles.todoShowCompleted }, showCompleted ? "Hide completed" : `Show completed (${hiddenCount})`), showCompleted && /* @__PURE__ */ React.createElement("div", { style: styles.todoCompletedGroup }, /* @__PURE__ */ React.createElement("div", { style: styles.todoCompletedLabel }, "Completed"), completedItems.map((it) => renderTodoRow(it, false)))))
@@ -7742,7 +7875,7 @@ function UndoHistoryModal({ songId, songTitle, onUndo, onClose }) {
     setUndoing(null);
   }
   var hasEntries = entries && entries.length > 0;
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 380, maxHeight: "80vh", display: "flex", flexDirection: "column", ...swipe.card }, onClick: function(e) {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 380, maxHeight: "80vh", display: "flex", flexDirection: "column", ...swipe.card }, onClick: function(e) {
     e.stopPropagation();
   } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, /* @__PURE__ */ React.createElement(Icon, { name: "clock", size: 15, color: "var(--dim)", style: { marginRight: 6, verticalAlign: "-2px" } }), "Edit History"), songTitle && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "var(--dim)", marginTop: 2 } }, songTitle)), /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: { ...styles.metaIconBtn, padding: 4 }, "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16, color: "var(--dim)" }))), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, overflowY: "auto", margin: "0 -6px", padding: "0 6px" } }, entries === null ? /* @__PURE__ */ React.createElement("div", { style: { textAlign: "center", padding: 20, color: "var(--dim)", fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { name: "loader", size: 18, color: "var(--dim)", className: "spin" })) : !hasEntries ? /* @__PURE__ */ React.createElement("div", { style: { textAlign: "center", padding: 20, color: "var(--dim)", fontSize: 13 } }, "No recent changes to undo.") : entries.map(function(entry) {
     var isUndone = undone.has(entry.id);
@@ -7799,7 +7932,7 @@ function GlobalUndoHistoryModal({ onUndo, onClose }) {
     setUndoing(null);
   }
   var hasEntries = entries && entries.length > 0;
-  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 380, maxHeight: "80vh", display: "flex", flexDirection: "column", ...swipe.card }, onClick: function(e) {
+  return /* @__PURE__ */ React.createElement("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ React.createElement("div", { style: { ...styles.modalCard, maxWidth: 380, maxHeight: "80vh", display: "flex", flexDirection: "column", ...swipe.card }, onClick: function(e) {
     e.stopPropagation();
   } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: styles.modalTitle }, /* @__PURE__ */ React.createElement(Icon, { name: "clock", size: 15, color: "var(--dim)", style: { marginRight: 6, verticalAlign: "-2px" } }), "Recent Edits"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: { ...styles.metaIconBtn, padding: 4 }, "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16, color: "var(--dim)" }))), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, overflowY: "auto", margin: "0 -6px", padding: "0 6px" } }, entries === null ? /* @__PURE__ */ React.createElement("div", { style: { textAlign: "center", padding: 20, color: "var(--dim)", fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { name: "loader", size: 18, color: "var(--dim)", className: "spin" })) : !hasEntries ? /* @__PURE__ */ React.createElement("div", { style: { textAlign: "center", padding: 20, color: "var(--dim)", fontSize: 13 } }, "No recent edits.") : entries.map(function(entry) {
     var isUndone = undone.has(entry.id);
@@ -8108,7 +8241,8 @@ function SongDetail({
         transition: swiping ? "none" : "transform 0.25s ease",
         boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
       },
-      onTouchStart: handleSwipeStart
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart
     },
     /* @__PURE__ */ React.createElement("div", { style: styles.detailTopBar }, /* @__PURE__ */ React.createElement("div", { style: styles.backStack }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: styles.backBtn }, /* @__PURE__ */ React.createElement(Icon, { name: "chevronLeft", size: 19, color: "var(--text)" }), /* @__PURE__ */ React.createElement("span", null, "Setlist")), /* @__PURE__ */ React.createElement(StatusDot, { saveState, syncStatus, lastError: lastSaveError })), /* @__PURE__ */ React.createElement("div", { style: { position: "relative", flexShrink: 0, marginTop: 9 } }, /* @__PURE__ */ React.createElement("button", { onClick: () => setShowDotPicker((v) => !v), style: styles.dotBtn, "aria-label": "Change color" }, /* @__PURE__ */ React.createElement("span", { style: { ...styles.dot, width: 13, height: 13, background: getDotColor(song, viewProfiles && viewProfiles.activeViewId) } })), showDotPicker && /* @__PURE__ */ React.createElement("div", { style: styles.dotPicker }, DOT_COLORS.map((c) => /* @__PURE__ */ React.createElement(
       "button",
@@ -8290,7 +8424,7 @@ function SongDetail({
         const editingThisLinks = linksEditModeFor === id;
         const isRecording = def.id === "recording";
         if (activeTab === "attachments") {
-          return /* @__PURE__ */ React.createElement(React.Fragment, { key: id }, emptyDividerEl, /* @__PURE__ */ React.createElement("div", { ref: setRowRef(id), style: { ...styles.attachSection, ...activeDragId === id ? styles.dragging : {} } }, /* @__PURE__ */ React.createElement("div", { style: styles.attachSectionHeader }, sectionEditMode && /* @__PURE__ */ React.createElement("span", { onPointerDown: startDrag(id), style: { ...styles.atomicDragHandle, marginTop: 0 }, "data-swipe-ignore": "true" }, /* @__PURE__ */ React.createElement(Icon, { name: "grip", size: 15, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("span", { style: { ...styles.atomicLabel, flex: 1 } }, def.label), /* @__PURE__ */ React.createElement("div", { style: { position: "relative" }, "data-menu-root": true }, /* @__PURE__ */ React.createElement("button", { onClick: () => setOpenMenuFor((cur) => cur === id ? null : id), style: styles.atomicMenuBtn, "aria-label": "Section options" }, /* @__PURE__ */ React.createElement(Icon, { name: "moreHorizontal", size: 15, color: "var(--dim)" })), renderMenu(id, def))), editingThisLinks && /* @__PURE__ */ React.createElement("div", { style: { padding: "0 4px 8px" } }, /* @__PURE__ */ React.createElement(
+          return /* @__PURE__ */ React.createElement(React.Fragment, { key: id }, emptyDividerEl, /* @__PURE__ */ React.createElement("div", { ref: setRowRef(id), style: { ...styles.attachSection, ...activeDragId === id ? styles.draggingBottom : {} } }, /* @__PURE__ */ React.createElement("div", { style: styles.attachSectionHeader }, sectionEditMode && /* @__PURE__ */ React.createElement("span", { onPointerDown: startDrag(id), style: { ...styles.atomicDragHandle, marginTop: 0 }, "data-swipe-ignore": "true" }, /* @__PURE__ */ React.createElement(Icon, { name: "grip", size: 15, color: "var(--dim)" })), /* @__PURE__ */ React.createElement("span", { style: { ...styles.atomicLabel, flex: 1 } }, def.label), /* @__PURE__ */ React.createElement("div", { style: { position: "relative" }, "data-menu-root": true }, /* @__PURE__ */ React.createElement("button", { onClick: () => setOpenMenuFor((cur) => cur === id ? null : id), style: styles.atomicMenuBtn, "aria-label": "Section options" }, /* @__PURE__ */ React.createElement(Icon, { name: "moreHorizontal", size: 15, color: "var(--dim)" })), renderMenu(id, def))), editingThisLinks && /* @__PURE__ */ React.createElement("div", { style: { padding: "0 4px 8px" } }, /* @__PURE__ */ React.createElement(
             LinksListEditor,
             {
               value: linksArr,
@@ -8564,7 +8698,7 @@ const rawStyles = {
   refreshBtn: { background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 8, width: 30, height: 30, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" },
   tabRow: { display: "flex", gap: 6, padding: "0 16px 10px" },
   tab: { flex: 1, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 10, padding: "9px 6px", color: "var(--dim)", fontFamily: "var(--display)", fontWeight: 600, fontSize: 12.5, letterSpacing: "0.03em", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 3 },
-  tabActive: { background: "var(--gold)", color: "var(--bg)", borderColor: "var(--gold)" },
+  tabActive: { background: "var(--gold)", color: "var(--bg)", border: "1px solid var(--gold)" },
   tabCount: { fontFamily: "var(--mono)", fontSize: 10.5, color: "var(--dim)" },
   searchRow: { display: "flex", alignItems: "center", gap: 8, margin: "2px 16px 12px", background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 10, padding: "9px 12px" },
   searchInput: { flex: 1, minWidth: 0, background: "transparent", border: "none", color: "var(--text)", fontSize: 16, padding: "1px 2px" },
@@ -8599,7 +8733,7 @@ const rawStyles = {
   slSheetHead: { display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 10 },
   slSheetNew: { background: "none", border: "none", color: "var(--gold)", fontFamily: "var(--display)", fontWeight: 600, fontSize: 12, letterSpacing: "0.04em", textTransform: "uppercase", cursor: "pointer" },
   slSwitchRow: { display: "flex", alignItems: "flex-start", gap: 9, borderRadius: 11, padding: 9, border: "1px solid transparent", marginBottom: 3 },
-  slSwitchRowCur: { background: "rgba(227,168,59,0.07)", borderColor: "rgba(227,168,59,0.3)" },
+  slSwitchRowCur: { background: "rgba(227,168,59,0.07)", border: "1px solid rgba(227,168,59,0.3)" },
   slSwitchStar: { width: 26, height: 26, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "none", border: "none", cursor: "pointer", marginTop: -1, padding: 0 },
   slSwitchRowMain: { flex: 1, minWidth: 0, background: "none", border: "none", textAlign: "left", cursor: "pointer", padding: 0, paddingTop: 3 },
   slSwitchName: { fontFamily: "var(--display)", fontWeight: 600, fontSize: 15, color: "var(--text)" },
@@ -8608,20 +8742,21 @@ const rawStyles = {
   slToggleRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 16 },
   slToggleTitle: { fontFamily: "var(--display)", fontWeight: 600, fontSize: 14.5, color: "var(--text)", display: "flex", alignItems: "center", gap: 6 },
   slToggleSwitch: { width: 42, height: 24, borderRadius: 12, background: "var(--surface-raised)", border: "1px solid var(--line)", position: "relative", flexShrink: 0, cursor: "pointer" },
-  slToggleSwitchOn: { background: "rgba(227,168,59,0.22)", borderColor: "var(--gold)" },
+  slToggleSwitchOn: { background: "rgba(227,168,59,0.22)", border: "1px solid var(--gold)" },
   slToggleKnob: { position: "absolute", top: 2, left: 2, width: 18, height: 18, borderRadius: "50%", background: "var(--dim)", transition: "left 0.15s" },
   slToggleKnobOn: { left: 20, background: "var(--gold)" },
   slFieldLabel: { fontFamily: "var(--mono)", fontSize: 9.5, color: "var(--dim)", letterSpacing: "0.09em", textTransform: "uppercase", marginBottom: 4 },
   slStartRow: { display: "flex", gap: 6, flexWrap: "wrap" },
   slStartChip: { background: "none", border: "1px solid var(--line)", borderRadius: 6, padding: "6px 10px", color: "var(--dim)", fontFamily: "var(--body)", fontSize: 11.5, cursor: "pointer" },
-  slStartChipOn: { color: "var(--gold)", borderColor: "rgba(227,168,59,0.5)" },
+  slStartChipOn: { color: "var(--gold)", border: "1px solid rgba(227,168,59,0.5)" },
   slFormActions: { display: "flex", gap: 8, marginTop: 16 },
   slStepRow: { display: "flex", alignItems: "center", gap: 14, marginTop: 6 },
   slStep: { width: 34, height: 34, borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--gold)", fontFamily: "var(--mono)", fontSize: 19, lineHeight: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", touchAction: "manipulation" },
   slStepValue: { fontFamily: "var(--mono)", fontSize: 17, color: "var(--text)", minWidth: 24, textAlign: "center" },
   breakRow: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, padding: "8px 6px 4px" },
   breakLabel: { fontFamily: "var(--display)", fontWeight: 600, fontSize: 11.5, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--dim)", textAlign: "center" },
-  dragging: { opacity: 0.6, borderColor: "var(--gold)", boxShadow: "0 4px 14px rgba(0,0,0,0.4)" },
+  dragging: { opacity: 0.6, border: "1px solid var(--gold)", boxShadow: "0 4px 14px rgba(0,0,0,0.4)" },
+  draggingBottom: { opacity: 0.6, borderBottom: "1px solid var(--gold)", boxShadow: "0 4px 14px rgba(0,0,0,0.4)" },
   sectionDivider: { display: "flex", alignItems: "center", gap: 8, padding: "12px 6px 6px" },
   sectionDividerLabel: { fontFamily: "var(--display)", fontWeight: 600, fontSize: 13, letterSpacing: "0.1em", textTransform: "uppercase", color: "var(--gold)", flex: 1 },
   sectionDividerCount: { fontFamily: "var(--mono)", fontSize: 11, color: "var(--dim)" },
@@ -8680,12 +8815,12 @@ const rawStyles = {
   wsCount: { display: "flex", alignItems: "center", gap: 3, flexShrink: 0 },
   wsStep: { width: 24, height: 26, borderRadius: 7, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--gold)", fontFamily: "var(--mono)", fontSize: 15, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, cursor: "pointer", touchAction: "manipulation" },
   wsCountInput: { width: 36, height: 26, background: "var(--surface-raised)", border: "1px solid var(--line)", borderRadius: 7, color: "var(--text)", fontFamily: "var(--mono)", fontSize: 16, textAlign: "center", padding: 0 },
-  wsBody: { position: "relative", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" },
+  wsBody: { position: "relative", flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflowY: "hidden", touchAction: "none" },
   wsDropLine: { position: "absolute", left: 0, right: 0, height: 3, borderRadius: 2, background: "var(--gold)", boxShadow: "0 0 6px rgba(227,168,59,0.7)", pointerEvents: "none", zIndex: 30 },
   wsSpotWrap: { position: "relative", flexShrink: 0, borderRadius: 7, overflow: "hidden" },
   wsSpot: { position: "absolute", inset: 0, display: "flex", alignItems: "center", gap: 5, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 7, padding: "0 5px 0 3px", transition: "transform .18s ease", cursor: "pointer" },
   wsSpotEmpty: { position: "absolute", inset: 0, display: "flex", alignItems: "center", gap: 5, background: "var(--bg)", transition: "transform .18s ease", border: "1px dashed var(--line)", borderRadius: 7, padding: "0 5px 0 3px", cursor: "pointer" },
-  wsSpotDrop: { borderColor: "var(--gold)", borderStyle: "solid", background: "rgba(227,168,59,0.14)" },
+  wsSpotDrop: { border: "1px solid var(--gold)", background: "rgba(227,168,59,0.14)" },
   wsNum: { fontFamily: "var(--mono)", fontSize: 10.5, color: "var(--dim)", minWidth: 15, textAlign: "right", flexShrink: 0 },
   wsDot: { width: 6, height: 6, borderRadius: "50%", flexShrink: 0, boxShadow: "0 0 4px currentColor" },
   wsTitle: { flex: 1, minWidth: 0, fontFamily: "var(--display)", fontWeight: 600, lineHeight: 1.08, letterSpacing: "0.01em", color: "var(--text)", display: "-webkit-box", WebkitBoxOrient: "vertical", overflow: "hidden", overflowWrap: "anywhere" },
@@ -8788,8 +8923,8 @@ const rawStyles = {
   metroPanel: { padding: "4px 0 10px 0", display: "flex", flexDirection: "column" },
   metroRow: { display: "flex", alignItems: "stretch", gap: 6 },
   metroBar: { flex: 1, minWidth: 0, height: 42, borderRadius: 9, border: "1.5px solid var(--line)", background: "var(--surface)", cursor: "pointer", WebkitTapHighlightColor: "transparent" },
-  metroBarPaused: { borderStyle: "dashed" },
-  metroBarIdle: { borderStyle: "dashed", opacity: 0.55, cursor: "default" },
+  metroBarPaused: { border: "1.5px dashed var(--line)" },
+  metroBarIdle: { border: "1.5px dashed var(--line)", opacity: 0.55, cursor: "default" },
   metroStep: { width: 34, flexShrink: 0, borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--text)", fontSize: 20, fontFamily: "var(--mono)", lineHeight: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", touchAction: "manipulation", userSelect: "none", WebkitUserSelect: "none", WebkitTouchCallout: "none", WebkitTapHighlightColor: "transparent" },
   metroTap: { flexShrink: 0, padding: "0 13px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--text)", fontFamily: "var(--display)", fontWeight: 600, fontSize: 12, letterSpacing: "0.07em", textTransform: "uppercase", cursor: "pointer", WebkitTapHighlightColor: "transparent" },
   metroHint: { fontSize: 11, color: "var(--dim)", margin: "6px 0 0 0", minHeight: 13 },
@@ -8815,7 +8950,7 @@ const rawStyles = {
   // Song detail tab bar
   songTabBar: { display: "flex", flexShrink: 0, borderBottom: "1px solid var(--line)", padding: "0 14px", gap: 0 },
   songTabBtn: { flex: 1, background: "none", border: "none", borderBottom: "2px solid transparent", color: "var(--dim)", fontFamily: "var(--display)", fontWeight: 500, fontSize: 13.5, letterSpacing: "0.04em", textTransform: "uppercase", padding: "10px 4px 8px", cursor: "pointer", textAlign: "center" },
-  songTabBtnActive: { color: "var(--gold)", borderBottomColor: "var(--gold)" },
+  songTabBtnActive: { color: "var(--gold)", borderBottom: "2px solid var(--gold)" },
   // Attachments tab styles
   attachSection: { borderBottom: "1px solid var(--line)", padding: "0 14px" },
   attachSectionHeader: { display: "flex", alignItems: "center", gap: 5, padding: "9px 0" },
@@ -8859,7 +8994,7 @@ const rawStyles = {
   todoRow: { position: "relative", overflow: "hidden", borderBottom: "1px solid var(--line)", borderTop: "2px solid transparent" },
   todoRowInner: { position: "relative", zIndex: 1, display: "flex", alignItems: "center", gap: 10, padding: "9px 2px", background: "var(--surface)", touchAction: "pan-y" },
   todoCheck: { width: 20, height: 20, borderRadius: "50%", border: "1.5px solid var(--dim)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, cursor: "pointer" },
-  todoCheckDone: { borderColor: "var(--gold)", background: "var(--gold)" },
+  todoCheckDone: { border: "1.5px solid var(--gold)", background: "var(--gold)" },
   todoTextInput: { flex: 1, minWidth: 0, background: "none", border: "none", color: "var(--text)", fontSize: 16, padding: "2px 0" },
   todoTextDone: { color: "var(--dim)", textDecoration: "line-through" },
   todoDragHandle: { color: "var(--dim)", cursor: "grab", display: "flex", touchAction: "none", flexShrink: 0 },
@@ -8923,10 +9058,10 @@ const rawStyles = {
   printSwitchRow: { display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 14 },
   printSwitch: { position: "relative", width: 44, height: 26, borderRadius: 13, flexShrink: 0, transition: "background 0.15s" },
   printSwitchKnob: { position: "absolute", top: 3, left: 3, width: 20, height: 20, borderRadius: 10, background: "#fff", transition: "transform 0.15s" },
-  copyFormatOn: { borderColor: "var(--gold)", color: "var(--gold)", background: "rgba(227,168,59,0.10)" },
+  copyFormatOn: { border: "1px solid var(--gold)", color: "var(--gold)", background: "rgba(227,168,59,0.10)" },
   copyFormatBtn: { display: "block", width: "100%", textAlign: "left", background: "var(--surface-raised)", border: "1px solid var(--line)", borderRadius: 10, padding: "12px 14px", color: "var(--text)", fontFamily: "var(--body)", fontSize: 14.5, cursor: "pointer" },
   viewPickerOption: { display: "block", width: "100%", textAlign: "left", background: "var(--surface-raised)", border: "1px solid var(--line)", borderRadius: 10, padding: "13px 14px", color: "var(--text)", fontFamily: "var(--display)", fontWeight: 600, fontSize: 15, cursor: "pointer" },
-  viewPickerOptionActive: { borderColor: "var(--gold)", color: "var(--gold)", background: "rgba(227,168,59,0.1)" },
+  viewPickerOptionActive: { border: "1px solid var(--gold)", color: "var(--gold)", background: "rgba(227,168,59,0.1)" },
   modalOption: { display: "block", width: "100%", textAlign: "left", background: "var(--surface-raised)", border: "1px solid var(--line)", borderRadius: 10, padding: 12, marginBottom: 10, cursor: "pointer" },
   modalOptionTitle: { fontFamily: "var(--display)", fontWeight: 600, fontSize: 14.5, color: "var(--text)", marginBottom: 2 },
   modalOptionDesc: { fontSize: 12, color: "var(--dim)" },
