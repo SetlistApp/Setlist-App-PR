@@ -26,7 +26,14 @@
   var SAVE_AFTER_MS = 800;      // save a section this long after you stop typing
   var RETRY_MS = 5000;          // try a failed save again after this long
   var IDLE_MS = 2000;           // another phone's change to the section you're typing in waits until you pause this long
-  var UNDO_MS = 10000;          // how long "Undo" stays after deleting a song
+  var UNDO_MS = 10000;
+  // Section titles are shown in Title Case (2.3.0-beta3, Alex: "Verse 1", never all capitals). Only the
+  // drawn title changes; the typed text is kept as typed. An all-capitals title is lowered first;
+  // otherwise only each word's first letter is raised, so names like "McCartney" stay as written.
+  function titleCase(t) {
+    if (t === t.toUpperCase()) t = t.toLowerCase();
+    return t.replace(/(^|[\s(\-\/"“])(\p{L})/gu, function (m, p, c) { return p + c.toUpperCase(); });
+  }          // how long "Undo" stays after deleting a song
   // Lyrics save to the Setlist app's songs (song_lyric_sections), only inside the Setlist app (it
   // passes its database client). Anywhere else (the test site) songs are practice ones kept in the
   // browser tab and never sent anywhere. #practice forces that inside Setlist too, for testing.
@@ -237,6 +244,9 @@
       return info.letter ? `<span class="sw-lr ${kindClass(info)}">${info.letter}</span>` : '<span class="sw-lr sw-none"></span>';
     }
 
+    function countSwitch() {
+      return `<button class="sw-switch ${showCounts ? 'sw-on' : ''}" data-act="ed-counts"><span></span>Syllables &amp; rhymes</button>`;
+    }
     function songPage() {
       connect();
       if (notFound) return '<div class="sw-wempty">Couldn’t find this song’s lyrics.</div>';
@@ -244,11 +254,11 @@
       if (!song) return `${storeProblem ? problemBox() : '<div class="sw-wempty">Opening…</div>'}`;
       return `<div class="sw-wordslot"><div class="sw-wordbar" data-wordbar hidden></div></div>
         <div class="sw-songbar">${ctx.singleSong ? '' : '<button class="sw-back" data-act="ed-back" aria-label="Back to songs">‹</button>'}
-          ${ctx.singleSong ? '<span class="sw-grow"></span>'   /* inside a Setlist song page, which already shows the title */
+          ${ctx.singleSong ? countSwitch() + '<span class="sw-grow"></span>'   /* inside a Setlist song page, which already shows the title; the switch sits on this row (2.3.0-beta3) */
             : store.canRename === false ? `<div class="sw-title sw-keepcase">${esc(song.title || 'Untitled')}</div>`
             : `<input class="sw-title sw-keepcase" data-title value="${esc(song.title || '')}" placeholder="Song title" autocomplete="off">`}
           ${status()}<button class="sw-dots" data-act="ed-songmenu" aria-label="Song menu">⋯</button></div>
-        <div class="sw-countbar"><button class="sw-switch ${showCounts ? 'sw-on' : ''}" data-act="ed-counts"><span></span>Syllables &amp; rhymes</button></div>
+        ${ctx.singleSong ? '' : '<div class="sw-countbar">' + countSwitch() + '</div>'}
         <div class="sw-box ${showCounts ? '' : 'sw-nocounts'}"><div class="sw-tawrap">
           <textarea class="sw-ta sw-one" data-body="song" rows="1" placeholder="Tap to write… Start a line with # for a section title (# Chorus)." autocapitalize="sentences" spellcheck="true">${esc(SW.songs.sheetText(rows))}</textarea>
           <div class="sw-gutter" data-gutter></div><div class="sw-mirror" aria-hidden="true"></div></div></div>
@@ -632,7 +642,7 @@
           // place, invisible, so it takes exactly the room the box gives it; the title is drawn over it.
           // On the cursor's line it shows as typed, so the cursor sits right and you can erase the "#".
           if (i === cl) return `<div class="sw-tl">${esc(l) || '&#8203;'}</div>`;
-          return `<div class="sw-tl"><span class="sw-tlas">${esc(l)}</span><span class="sw-tlcap">${esc(l.replace(/^#\s*/, ''))}</span></div>`;
+          return `<div class="sw-tl"><span class="sw-tlas">${esc(l)}</span><span class="sw-tlcap">${esc(titleCase(l.replace(/^#\s*/, '')))}</span></div>`;
         }
         var sch = schemes[at.row];
         return `<div>${underlined(l, sch && sch.lines[at.line]) || '&#8203;'}</div>`;
@@ -704,7 +714,7 @@
       var cl = caretLine(ta);
       var onTitle = cl >= 0 && /^#/.test(ta.value.split('\n')[cl] || '');
       var w = cl >= 0 && !onTitle ? wordAtCursor(ta) : '';
-      if (!w) { bar.hidden = true; barWord = ''; var a = scrollParent(ctx.el); if (a) a.style.scrollPaddingTop = ''; return; }
+      if (!w) { bar.hidden = true; barWord = ''; placeBar(bar); return; }
       bar.hidden = false;
       if (w !== barWord) {
         barWord = w;
@@ -752,10 +762,43 @@
       }
       return null;
     }
-    /** Keep the line being typed from hiding under the bar when the browser scrolls to the cursor. */
+    /** Keep the bar on screen and the line being typed from hiding under it.
+        When the keyboard opens, iOS slides the whole page up to show the cursor (the visible area's
+        offsetTop grows); the song tabs and the pinned bar slide up with it, under the status bar and
+        Dynamic Island ("cut off at the top", 2.3.0). So the bar is pushed down by however far the
+        top of the lyrics area is above the visible area (plus any safe-area inset), and only then;
+        otherwise it stays exactly where CSS puts it. Only the top edge is measured: the keyboard's
+        position (what broke in 2.0.8.1-beta1) isn't used. */
+    var safeProbe = null;
+    function safeTop() {
+      if (!safeProbe) {
+        safeProbe = document.createElement('div');
+        safeProbe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top)';
+        document.body.appendChild(safeProbe);
+      }
+      return parseFloat(getComputedStyle(safeProbe).paddingTop) || 0;
+    }
+    function barShift(area) {
+      var vv = window.visualViewport;
+      var visibleTop = (vv ? vv.offsetTop : 0) + safeTop();
+      // Where the bar sticks: the area's top inside its border and padding (the song tabs sit in that padding).
+      var cs = getComputedStyle(area);
+      var edge = area.getBoundingClientRect().top + area.clientTop + (parseFloat(cs.paddingTop) || 0);
+      return Math.max(0, Math.round(visibleTop - edge));
+    }
     function placeBar(bar) {
-      var area = scrollParent(ctx.el);
-      if (area) area.style.scrollPaddingTop = bar.offsetHeight + 'px';
+      var area = scrollParent(ctx.el), slot = bar.parentElement;
+      var shift = area && !bar.hidden ? barShift(area) : 0;
+      if (slot) slot.style.top = shift ? shift + 'px' : '';
+      if (area) area.style.scrollPaddingTop = bar.hidden ? '' : (shift + bar.offsetHeight) + 'px';
+    }
+    function onViewportMove() {
+      var bar = ctx.el.querySelector('[data-wordbar]');
+      if (bar && !bar.hidden) placeBar(bar);
+    }
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('scroll', onViewportMove);
+      window.visualViewport.addEventListener('resize', onViewportMove);
     }
 
     /** The cursor moved: show the "#" of the title it's on (and hide the one it left), update the word bar. */
@@ -928,6 +971,11 @@
         flush();
         if (stopLive) { stopLive(); stopLive = null; }
         if (undo) clearTimeout(undo.timer);
+        if (window.visualViewport) {
+          window.visualViewport.removeEventListener('scroll', onViewportMove);
+          window.visualViewport.removeEventListener('resize', onViewportMove);
+        }
+        if (safeProbe && safeProbe.parentNode) safeProbe.parentNode.removeChild(safeProbe);
       },
       isBusy: function () {
         return !!(typing() || saving || structBusy || Object.keys(pending).length);
