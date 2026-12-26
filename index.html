@@ -356,6 +356,8 @@ function Icon({ name, size = 18, color = "currentColor", style, className }) {
       return /* @__PURE__ */ h("svg", { ...common }, /* @__PURE__ */ h("polyline", { points: "23 4 23 10 17 10" }), /* @__PURE__ */ h("path", { d: "M20.49 15a9 9 0 1 1-2.13-9.36L23 10" }));
     case "share":
       return /* @__PURE__ */ h("svg", { ...common }, /* @__PURE__ */ h("path", { d: "M12 3v12" }), /* @__PURE__ */ h("polyline", { points: "8 7 12 3 16 7" }), /* @__PURE__ */ h("path", { d: "M8 10H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2" }));
+    case "stage":
+      return /* @__PURE__ */ h("svg", { ...common }, /* @__PURE__ */ h("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }), /* @__PURE__ */ h("circle", { cx: "12", cy: "9.5", r: "1.5" }), /* @__PURE__ */ h("circle", { cx: "7.5", cy: "15", r: "1.5" }), /* @__PURE__ */ h("circle", { cx: "16.5", cy: "15", r: "1.5" }));
     case "clipboard":
       return /* @__PURE__ */ h("svg", { ...common }, /* @__PURE__ */ h("path", { d: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" }), /* @__PURE__ */ h("rect", { x: "8", y: "2", width: "8", height: "4", rx: "1", ry: "1" }));
     case "menu":
@@ -1131,6 +1133,7 @@ const RELOAD_SNAPSHOT_MAX_AGE_MS = 6e4;
 const PENDING_EDITS_KEY = storageKey(LEGACY_PENDING_EDITS_KEY, storageChannel());
 const GENERAL_TODOS_PENDING_KEY = storageKey("bandSetlist_pendingGeneralTodos", storageChannel());
 const SHARED_SAVES_PENDING_KEY = storageKey("bandSetlist_pendingSharedSaves", storageChannel());
+const PREF_PACK_FOLD_KEY = storageKey("bandSetlist_packFold", storageChannel());
 const AUTO_DRIVE_SCAN_KEY = storageKey("bandSetlist_lastAutoDriveScan", storageChannel());
 const PENDING_EDITS_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
 const RETRY_DELAY_MS = 3e3;
@@ -1143,7 +1146,7 @@ function nextRetryDelay(attempt) {
   const base = Math.min(RETRY_DELAY_MS * Math.pow(2, n), RETRY_MAX_DELAY_MS);
   return base + Math.floor(Math.random() * 2e3);
 }
-const APP_VERSION = "2.3.0";
+const APP_VERSION = "2.3.0.1";
 var _realtimeStatus = "not configured";
 function readRecoverablePatches(raw, now) {
   try {
@@ -1323,7 +1326,8 @@ async function loadAllDataFromSupabase() {
   var results = await Promise.all([
     client.from("songs").select("*"),
     client.from("setlists").select("*"),
-    client.from("config").select("*"),
+    client.from("config").select("*").not("key", "like", STAGE_PLOT_FILE + "%"),
+    // the stage plot's file loads by itself (loadStagePlotFile)
     client.from("member_todos").select("member,items")
   ]);
   var songsRes = results[0], setlistsRes = results[1], configRes = results[2], todosRes = results[3];
@@ -1395,6 +1399,15 @@ async function loadAllDataFromSupabase() {
     // Each recording's length in seconds by Drive file id (2.3.0-beta9; 0 = can't be read), filled in the
     // background by readRecordingLengths. A config row: no song rows are rewritten for it.
     recordingLengths: configMap.recordingLengths && typeof configMap.recordingLengths === "object" && !Array.isArray(configMap.recordingLengths) ? configMap.recordingLengths : {},
+    // The band's packing list and each show's ticks (see PackingScreen). {} = none saved yet;
+    // a copy cached by an older version has no `packing` at all, and the page waits for a real load.
+    packing: configMap.packing && typeof configMap.packing === "object" && !Array.isArray(configMap.packing) ? configMap.packing : {},
+    // The booking checklist and each show's checks and answers (see BOOKING_STARTER), loaded like the packing list.
+    booking: configMap.booking && typeof configMap.booking === "object" && !Array.isArray(configMap.booking) ? configMap.booking : {},
+    // Which venue each show is at and who it's with (see "Venues").
+    venues: configMap.venues && typeof configMap.venues === "object" && !Array.isArray(configMap.venues) ? configMap.venues : {},
+    // { file, files } = the band's stage plot and its past versions, {} = none yet (see StagePlotScreen).
+    stagePlot: configMap.stagePlot && typeof configMap.stagePlot === "object" ? configMap.stagePlot : {},
     sectionOrder,
     songOrder,
     sectionDefs: configMap.sectionDefs || [],
@@ -2527,7 +2540,7 @@ function useGeneralTodos(env) {
   }
   return { lists, listsRef, available, applyServer, update, flush, hasPending, retryAll };
 }
-const SHARED_CONFIG_FIELDS = { views: "views", sectionDefs: "sectionDefs", tags: "tags", originalsOrder: "originalsOrder", defaultAutoMoved: "defaultAutoMoved", showTimes: "showTimes", recordingLengths: "recordingLengths" };
+const SHARED_CONFIG_FIELDS = { views: "views", sectionDefs: "sectionDefs", tags: "tags", originalsOrder: "originalsOrder", defaultAutoMoved: "defaultAutoMoved", showTimes: "showTimes", recordingLengths: "recordingLengths", packing: "packing", booking: "booking", stagePlot: "stagePlot", venues: "venues" };
 function sharedKeyParts(key) {
   const i = key.indexOf(":");
   return { kind: key.slice(0, i), id: key.slice(i + 1) };
@@ -2746,6 +2759,7 @@ function App() {
   const [defaultAutoMoved, setDefaultAutoMoved] = useState([]);
   const [showTimes, setShowTimes] = useState({});
   const [recordingLengths, setRecordingLengths] = useState({});
+  const [packing, setPacking] = useState(void 0);
   const [serverLoaded, setServerLoaded] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [dupFromId, setDupFromId] = useState(null);
@@ -2761,6 +2775,17 @@ function App() {
   const [activeViewId, setActiveViewId] = useState("view5");
   const [showTodoScreen, setShowTodoScreen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showPacking, setShowPacking] = useState(false);
+  const [booking, setBooking] = useState(void 0);
+  const [showBooking, setShowBooking] = useState(false);
+  const [venues, setVenues] = useState({});
+  const [stagePlot, setStagePlot] = useState(void 0);
+  const [showStagePlot, setShowStagePlot] = useState(false);
+  const stagePlotId = stagePlot && (stagePlot.file || "");
+  useEffect(() => {
+    if (stagePlotId) loadStagePlotFile(stagePlotId).catch(() => {
+    });
+  }, [stagePlotId]);
   const [driveReview, setDriveReview] = useState({ duplicates: [], ambiguous: [], unmatched: [], applied: 0, alreadyLinked: 0 });
   const [showDriveReviewScreen, setShowDriveReviewScreen] = useState(false);
   const [showDriveFolderSettings, setShowDriveFolderSettings] = useState(false);
@@ -3203,11 +3228,15 @@ function App() {
         else if (id === "defaultAutoMoved") setDefaultAutoMoved(written);
         else if (id === "showTimes") setShowTimes(written || {});
         else if (id === "recordingLengths") setRecordingLengths(written || {});
+        else if (id === "packing") setPacking(written || {});
+        else if (id === "booking") setBooking(written || {});
+        else if (id === "venues") setVenues(written || {});
+        else if (id === "stagePlot") setStagePlot(written || {});
       }
     }
   });
   const sharedVals = useRef({});
-  sharedVals.current = { views, sectionDefs, tags: knownTags, originalsOrder, defaultAutoMoved, showTimes, recordingLengths };
+  sharedVals.current = { views, sectionDefs, tags: knownTags, originalsOrder, defaultAutoMoved, showTimes, recordingLengths, packing, booking, stagePlot, venues };
   function changeShared(key, fn) {
     const prev = sharedVals.current[key];
     const next = fn(prev);
@@ -3220,6 +3249,10 @@ function App() {
     else if (key === "defaultAutoMoved") setDefaultAutoMoved(next);
     else if (key === "showTimes") setShowTimes(next || {});
     else if (key === "recordingLengths") setRecordingLengths(next || {});
+    else if (key === "packing") setPacking(next || {});
+    else if (key === "booking") setBooking(next || {});
+    else if (key === "venues") setVenues(next || {});
+    else if (key === "stagePlot") setStagePlot(next || {});
     if (!loaded) return;
     shared.update("config:" + key, next, { base: prev === void 0 ? null : prev });
   }
@@ -3593,6 +3626,10 @@ function App() {
         setDefaultAutoMoved(data.defaultAutoMoved || []);
         setShowTimes(data.showTimes || {});
         setRecordingLengths(data.recordingLengths || {});
+        setPacking(data.packing);
+        setBooking(data.booking);
+        setVenues(data.venues || {});
+        setStagePlot(data.stagePlot);
         purgeOldDeletedShows(data.deletedSetlists);
         if (!data.offline) setServerLoaded(true);
         const loadedDefaultId = data.defaultSetlistId && loadedSetlists.some((sl) => sl.id === data.defaultSetlistId) ? data.defaultSetlistId : null;
@@ -3740,6 +3777,10 @@ function App() {
       setDefaultAutoMoved(data.defaultAutoMoved || []);
       setShowTimes(data.showTimes || {});
       setRecordingLengths(data.recordingLengths || {});
+      setPacking(data.packing);
+      setBooking(data.booking);
+      setVenues(data.venues || {});
+      setStagePlot(data.stagePlot);
       setDefaultSetlistId((prevDefaultId) => {
         if (nextDefaultId && nextDefaultId !== prevDefaultId) {
           const prevShow = nextSetlists.find((sl) => sl.id === prevDefaultId);
@@ -4607,9 +4648,25 @@ function App() {
     setlistsRef.current = setlistsRef.current.map((sl) => sl.id === id ? next : sl);
     setSetlists((prev) => prev.map((sl) => sl.id === id ? { ...sl, ...changed, ...setsChanged ? { sets: nextSets } : {} } : sl));
     if (Object.keys(changed).length) scheduleSetlistFieldsSave(id, changed);
+    if (changed.date !== void 0) changeShared("venues", (prev) => {
+      const saved = prev && prev.shows && prev.shows[id];
+      return saved ? { ...prev, shows: { ...prev.shows, [id]: { ...saved, date: changed.date } } } : prev;
+    });
     if (setsChanged) scheduleSetlistSetsSave(id, nextSets, cur.sets);
   }
-  function createSetlist({ venue, date, notes, copyFrom, copyFromId, setCount, breakMin, startMin, lengthMin, isDefault }) {
+  function saveShowVenue(id, parts, date) {
+    const name = showNameFrom(parts.venue, parts.with);
+    if (!name) return;
+    changeShared("venues", (prev) => venuesWith(prev, id, { ...parts, name, date }));
+  }
+  function renameShow(id, parts) {
+    const cur = setlistsRef.current.find((sl) => sl.id === id);
+    const name = showNameFrom(parts.venue, parts.with);
+    if (!cur || !name) return;
+    saveSetlistMeta(id, { venue: name, name });
+    saveShowVenue(id, parts, cur.date);
+  }
+  function createSetlist({ venue, venueParts, date, notes, copyFrom, copyFromId, setCount, breakMin, startMin, lengthMin, isDefault }) {
     const id = uid();
     const source = copyFromId ? setlists.find((sl) => sl.id === copyFromId) : activeSetlist;
     const base = copyFrom && source ? source.sets : null;
@@ -4618,6 +4675,7 @@ function App() {
     const next = { id, name: venue || "New Show", venue: venue || "", date: date || "", notes: notes || "", sets };
     setSetlists((prev) => [...prev, next]);
     scheduleSetlistFieldsSave(id, {}, next);
+    if (venueParts) saveShowVenue(id, venueParts, date);
     if (startMin != null || lengthMin != null) setShowTime(id, { startMin: startMin != null ? startMin : null, lengthMin: lengthMin != null ? lengthMin : null });
     selectSetlist(id);
     if (isDefault) setBandDefaultSetlist(id);
@@ -4888,6 +4946,7 @@ function App() {
   const currentPersonField = todoFieldForViewName(currentViewName);
   const todoMember = currentPersonField ? memberForTodoField(currentPersonField) : null;
   const openTodoCount = currentPersonField ? songs.reduce((sum, s) => sum + (s[currentPersonField] || []).filter((it) => !it.done).length, 0) + (general.lists && todoMember && general.lists[todoMember] || []).filter((it) => !it.done).length : 0;
+  const venueMemory = activeSetlist && (showBooking || showPacking || showSidebar) ? showVenueMemory(activeSetlist, setlists.concat(deletedSetlists), venues, booking, packing, showTimes[activeSetlist.id]) : null;
   const setlistBar = /* @__PURE__ */ h(
     SetlistBar,
     {
@@ -4954,6 +5013,10 @@ function App() {
       onSelectView: selectView,
       openTodoCount,
       onOpenTodoScreen: currentPersonField ? () => setShowTodoScreen(true) : null,
+      onOpenPacking: () => setShowPacking(true),
+      onOpenBooking: () => setShowBooking(true),
+      bookingLeft: venueMemory && booking !== void 0 && !isPastShow(activeSetlist, nowTick) ? venueMemory.left : 0,
+      onOpenStagePlot: () => setShowStagePlot(true),
       canUndo: undoLen > 0,
       canRedo: redoLen > 0,
       onUndo: performUndo,
@@ -5023,6 +5086,40 @@ function App() {
         setDriveFolderUrl(url);
       },
       onClose: () => setShowDriveFolderSettings(false)
+    }
+  ), showPacking && /* @__PURE__ */ h(
+    PackingScreen,
+    {
+      packing,
+      memory: activeSetlist ? venueMemory : null,
+      show: activeSetlist,
+      viewId: activeViewId,
+      views,
+      onChange: (fn) => changeShared("packing", fn),
+      onBooking: (fn) => changeShared("booking", fn),
+      onClose: () => setShowPacking(false)
+    }
+  ), showBooking && /* @__PURE__ */ h(
+    PackingScreen,
+    {
+      kind: "booking",
+      key: activeSetlist ? activeSetlist.id : "none",
+      packing: booking,
+      memory: activeSetlist ? venueMemory : null,
+      show: activeSetlist,
+      viewId: activeViewId,
+      views,
+      onChange: (fn) => changeShared("booking", fn),
+      onClose: () => setShowBooking(false)
+    }
+  ), showStagePlot && /* @__PURE__ */ h(
+    StagePlotScreen,
+    {
+      plot: stagePlot,
+      who: views[activeViewId] && views[activeViewId].name !== "All" ? views[activeViewId].name : "",
+      onChange: (fn) => changeShared("stagePlot", fn),
+      onNotice: showToast,
+      onClose: () => setShowStagePlot(false)
     }
   ), showSettings && /* @__PURE__ */ h(
     SettingsScreen,
@@ -5236,7 +5333,8 @@ function App() {
       },
       onDelete: removeSetlist,
       onSetDefault: setBandDefaultSetlist,
-      onRename: (id, nm) => saveSetlistMeta(id, { venue: nm, name: nm }),
+      venues,
+      onRename: renameShow,
       onNotes: (id, t) => saveSetlistMeta(id, { notes: t }),
       onDate: (id, d) => saveSetlistMeta(id, { date: d }),
       onTimes: setShowTime,
@@ -5282,6 +5380,8 @@ function App() {
     SetlistEditForm,
     {
       mode: showSetlistEdit,
+      shows: setlists,
+      venues,
       key: showSetlistEdit + ":" + (dupFromId || ""),
       setlist: showSetlistEdit === "edit" ? activeSetlist : null,
       copySource: showSetlistEdit === "new" && dupFromId ? setlists.find((sl) => sl.id === dupFromId) || null : null,
@@ -5404,7 +5504,7 @@ function SearchStatus({ saveState, syncStatus, lastError, typing }) {
 function TopBar({ isBeta, openTodoCount, onOpenSidebar, query, onQuery, searchInputRef, saveState, syncStatus, lastSaveError, right }) {
   return /* @__PURE__ */ h("div", { style: styles.topBar }, /* @__PURE__ */ h("button", { onClick: onOpenSidebar, style: styles.burgerBtn, "aria-label": "Menu" }, /* @__PURE__ */ h(Icon, { name: "menu", size: 22, color: isBeta ? "var(--gold)" : "var(--text)" }), openTodoCount > 0 && /* @__PURE__ */ h("span", { style: styles.burgerDot })), /* @__PURE__ */ h("div", { style: styles.searchField }, /* @__PURE__ */ h(Icon, { name: "search", size: 17, color: "var(--dim)", style: { flexShrink: 0 } }), /* @__PURE__ */ h("input", { ref: searchInputRef, "data-native-undo": "", value: query, onChange: (e) => onQuery(e.target.value), placeholder: "Search", style: styles.searchInput }), /* @__PURE__ */ h(SearchStatus, { saveState, syncStatus, lastError: lastSaveError, typing: !!query }), query && /* @__PURE__ */ h("button", { onClick: () => onQuery(""), style: styles.clearBtn, "aria-label": "Clear search" }, /* @__PURE__ */ h(Icon, { name: "x", size: 15, color: "var(--dim)" }))), right);
 }
-function Sidebar({ onClose, views, activeViewId, onSelectView, openTodoCount, onOpenTodoScreen, canUndo, canRedo, onUndo, onRedo, onOpenRecentEdits, deletedCount, onOpenRecentlyDeleted, driveNeedsAttentionCount, onOpenDriveReview, onCopySetlist, onRefresh, refreshing, manualRefreshing, onOpenZoom, onOpenSettings }) {
+function Sidebar({ onClose, views, activeViewId, onSelectView, openTodoCount, onOpenTodoScreen, onOpenPacking, onOpenBooking, bookingLeft, onOpenStagePlot, canUndo, canRedo, onUndo, onRedo, onOpenRecentEdits, deletedCount, onOpenRecentlyDeleted, driveNeedsAttentionCount, onOpenDriveReview, onCopySetlist, onRefresh, refreshing, manualRefreshing, onOpenZoom, onOpenSettings }) {
   const act = (fn) => () => {
     onClose();
     fn();
@@ -5418,7 +5518,1532 @@ function Sidebar({ onClose, views, activeViewId, onSelectView, openTodoCount, on
       "aria-label": "Viewing as"
     },
     VIEW_IDS.map((vid) => views[vid] ? /* @__PURE__ */ h("option", { key: vid, value: vid }, views[vid].name) : null)
-  )), onOpenTodoScreen && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenTodoScreen) }, /* @__PURE__ */ h(Icon, { name: "listCheck", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "My To-Dos"), openTodoCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarBadge }, openTodoCount)), /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: { ...styles.sidebarItem, opacity: canUndo ? 1 : 0.35 }, disabled: !canUndo, onClick: act(onUndo) }, /* @__PURE__ */ h(Icon, { name: "undo", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Undo")), /* @__PURE__ */ h("button", { style: { ...styles.sidebarItem, opacity: canRedo ? 1 : 0.35 }, disabled: !canRedo, onClick: act(onRedo) }, /* @__PURE__ */ h(Icon, { name: "redo", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Redo")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenRecentEdits) }, /* @__PURE__ */ h(Icon, { name: "clock", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Recent edits")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenRecentlyDeleted) }, /* @__PURE__ */ h(Icon, { name: "trash", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "Recently deleted"), deletedCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarCount }, deletedCount)), /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenDriveReview) }, /* @__PURE__ */ h(Icon, { name: "link", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "Drive links"), driveNeedsAttentionCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarBadge }, driveNeedsAttentionCount)), onCopySetlist && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onCopySetlist) }, /* @__PURE__ */ h(Icon, { name: "share", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Share setlist")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onRefresh), disabled: refreshing }, /* @__PURE__ */ h(Icon, { name: "refresh", size: 18, color: "var(--dim)", className: manualRefreshing ? "spin" : "" }), /* @__PURE__ */ h("span", null, "Refresh")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenZoom) }, /* @__PURE__ */ h(Icon, { name: "zoomIn", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Zoom")), onOpenSettings && /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenSettings) }, /* @__PURE__ */ h(Icon, { name: "gear", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Settings"))), /* @__PURE__ */ h("div", { style: styles.sidebarVersion }, "v", APP_VERSION))));
+  )), onOpenTodoScreen && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenTodoScreen) }, /* @__PURE__ */ h(Icon, { name: "listCheck", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "My To-Dos"), openTodoCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarBadge }, openTodoCount)), onOpenPacking && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenPacking) }, /* @__PURE__ */ h(Icon, { name: "clipboard", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Packing list")), onOpenBooking && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenBooking) }, /* @__PURE__ */ h(Icon, { name: "list", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Booking checklist"), bookingLeft > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarCount }, bookingLeft + " left")), onOpenStagePlot && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenStagePlot) }, /* @__PURE__ */ h(Icon, { name: "stage", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Stage plot")), /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: { ...styles.sidebarItem, opacity: canUndo ? 1 : 0.35 }, disabled: !canUndo, onClick: act(onUndo) }, /* @__PURE__ */ h(Icon, { name: "undo", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Undo")), /* @__PURE__ */ h("button", { style: { ...styles.sidebarItem, opacity: canRedo ? 1 : 0.35 }, disabled: !canRedo, onClick: act(onRedo) }, /* @__PURE__ */ h(Icon, { name: "redo", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Redo")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenRecentEdits) }, /* @__PURE__ */ h(Icon, { name: "clock", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Recent edits")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenRecentlyDeleted) }, /* @__PURE__ */ h(Icon, { name: "trash", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "Recently deleted"), deletedCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarCount }, deletedCount)), /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenDriveReview) }, /* @__PURE__ */ h(Icon, { name: "link", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", { style: { flex: 1 } }, "Drive links"), driveNeedsAttentionCount > 0 && /* @__PURE__ */ h("span", { style: styles.sidebarBadge }, driveNeedsAttentionCount)), onCopySetlist && /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onCopySetlist) }, /* @__PURE__ */ h(Icon, { name: "share", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Share setlist")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onRefresh), disabled: refreshing }, /* @__PURE__ */ h(Icon, { name: "refresh", size: 18, color: "var(--dim)", className: manualRefreshing ? "spin" : "" }), /* @__PURE__ */ h("span", null, "Refresh")), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenZoom) }, /* @__PURE__ */ h(Icon, { name: "zoomIn", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Zoom")), onOpenSettings && /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.sidebarSep }), /* @__PURE__ */ h("button", { style: styles.sidebarItem, onClick: act(onOpenSettings) }, /* @__PURE__ */ h(Icon, { name: "gear", size: 18, color: "var(--dim)" }), /* @__PURE__ */ h("span", null, "Settings"))), /* @__PURE__ */ h("div", { style: styles.sidebarVersion }, "v", APP_VERSION))));
+}
+const PACKING_STARTER = (() => {
+  const src = [
+    // In the order Alex dragged them into on beta (spares last in Alex's part).
+    [
+      "alex",
+      "Alex: Keys",
+      "",
+      ["Keyboard", "Pedals and cable loom", "Power cable (IEC)", "DI box", "Clip-on mic mount"],
+      "view1",
+      9,
+      {
+        1: ["Guitar", "Helix Floor", "Keyboard", "Keyboard loom", "Sax", "Sax wireless", "Vocal mic", "Cable bag"],
+        3: ["Keyboard", "Keyboard stand", "Pedals and cable loom", "Keyboard power cable (IEC)", "DI box", "Clip-on mic mount"],
+        8: ["Keyboard", "Keyboard stand", "Pedals and cable loom", "Power cable (IEC)", "DI box", "Clip-on mic mount"]
+      },
+      "Alex"
+    ],
+    [
+      "alexguitar",
+      "Alex: Guitar",
+      "",
+      ["Guitar", "Helix Floor", "Quarter-inch cable", "Power cable (IEC)", "Picks", "Capo (if needed)", "Slide (if needed)"],
+      "view1",
+      8,
+      { 3: ["Guitar", "Helix Floor", "Guitar cable", "Helix power cable (IEC)", "Picks", "Capo (if needed)", "Slide (if needed)"] }
+    ],
+    [
+      "alexother",
+      "Alex: Sax",
+      "",
+      ["Neck strap", "Wireless mic transmitter", "Wireless mic receiver", "Sax body and neck", "Mouthpiece, ligature and reed", "Spare reeds"],
+      "view1",
+      9,
+      {
+        3: ["Sax", "Sax wireless", "Vocal mic", "Cable bag"],
+        4: ["Neck strap", "Wireless mic transmitter", "Wireless mic receiver", "Sax body and neck", "Mouthpiece, ligature and reed", "Spare reeds", "Sax stand"],
+        5: ["Neck strap", "Wireless mic transmitter", "Wireless mic receiver", "Sax stand", "Sax body and neck", "Mouthpiece, ligature and reed", "Spare reeds"]
+      },
+      "Alex: Sax and vocals"
+    ],
+    // On their own (Alex): the other sections are what goes in each case, so a case is ready when its section is.
+    // All the band's guitar stands are here. Mic stands only come along sometimes: they stay home with the PA (BOOKING_PACKS).
+    ["alexstands", "Alex: Stands", "Every show", ["Keyboard stand", "Sax stand", "4 guitar stands"], "view1", 9],
+    ["alexextra", "Alex: Extra stands", "Only some shows", ["Mic stands"], "view1", 9],
+    ["alexpower", "Alex: Power and spares", "", ["Extension cable with tri-tap (keys + guitar)", "Spare cables: quarter-inch, IEC, TRS (keyboard pedals)"], "view1", 3],
+    [
+      "breakables",
+      "Drums: Breakables",
+      "Goes to every show",
+      ["Snare drum", "Cymbals", "Cymbal wing nuts", "Hi-hat clutch", "Kick pedal", "Throne", "Sticks", "Drum key", "Phone holder"],
+      "view2",
+      2,
+      { 1: ["Cymbals", "Snare", "Kick pedal", "Sticks"] }
+    ],
+    [
+      "fullkit",
+      "Drums: Full kit",
+      "Swipe left if a kit is provided",
+      ["Drum rug", "Shells (kick, toms, tom stands)", "Snare stand", "Hi-hat stand", "Cymbal stands", "Sandbag for the kick"],
+      "view2",
+      2,
+      { 1: ["Kick drum", "Toms", "Stands"] }
+    ],
+    // Amp stays home when the venue has one, by the section's id, so renaming it is fine (BOOKING_PACKS). Names don't repeat what their section says (Alex).
+    [
+      "caleb",
+      "Bass: Instrument",
+      "",
+      ["Bass", "Quarter-inch cable", "Bass stand", "Phone holder mount"],
+      "view3",
+      8,
+      { 1: ["Bass"], 4: ["Bass", "Bass amp"], 5: ["Bass", "Bass cable", "Bass stand (we usually pack it)", "Phone holder mount (we usually pack it)", "Bass amp", "Bass amp power cable (IEC)"] },
+      ["Caleb", "Bass", "Bass: Rig"]
+    ],
+    ["calebamp", "Bass: Amp", "", ["Bass amp", "Power cable (IEC)"], "view3", 8],
+    // One short list (Alex: "really simple"); the acoustic and its DI are one-offs.
+    [
+      "dan",
+      "Dan: Gear",
+      "",
+      ["2 guitars", "Kemper pedalboard", "Power cable (IEC)", "Quarter-inch cable", "Spare cables: quarter-inch, IEC", "Clip-on phone holder"],
+      "view4",
+      9,
+      {
+        1: ["Guitar"],
+        5: ["2 guitars", "2 guitar stands", "Kemper pedalboard", "Kemper power cable (IEC)", "Guitar cable (quarter-inch)", "Spare cables: quarter-inch, IEC", "Clip-on phone holder"],
+        8: ["2 guitars", "2 guitar stands", "Kemper pedalboard", "Power cable (IEC)", "Quarter-inch cable", "Spare cables: quarter-inch, IEC", "Clip-on phone holder"]
+      },
+      "Dan"
+    ],
+    ["merch", "Dan: Merch", "", ["Table", "Hat stand", "Merch box"], "view4", 7, { 1: ["Merch"], 5: ["Table", "Hat stand", "Merch box"] }, "Merch", ""],
+    // No revision for the stand: Alex had already added it by hand to beta's saved list. Batteries and cards are implied.
+    ["recording", "Recording", "", ["Camera", "Camera stand", "Audio recorder"]],
+    ["print", "Printouts", "Goes to every show", ["Set lists", "Stage plot", "Input list"], "", 5, { 3: ["Set lists", "Stage plot", "Input list"] }, "", "view1"],
+    // was under Alex
+    // Alex's mics and XLRs only come along with the PA (Alex): a venue's sound person uses their own.
+    ["pa", "PA", "Swipe left if the venue has one", ["Speakers", "Speaker stands", "Mixer", "iPad and charger", "Router (for the iPad)", "Mics", "DIs", "XLR cables", "Spare quarter-inch cables", "IEC power cables (speakers, plus spares for everyone)", "Power: extension cords, power strips, tri-taps"], "", 9, {
+      1: ["Speakers", "Speaker stands", "Mixer", "PA cables"],
+      5: ["Speakers", "Speaker stands", "Mixer", "iPad and charger", "Router (for the iPad)", "Mics", "Mic stands", "DIs", "XLR cables", "Spare quarter-inch cables", "IEC power cables (speakers, plus spares for everyone)", "Power: extension cords, power strips, tri-taps"]
+    }],
+    ["toolkit", "Toolkit", "Goes to every show", ["Gaffer tape", "Sharpie", "Spare batteries", "Flashlight", "Multitool", "Earplugs or in-ears"], "", 8]
+  ];
+  const itemId = (id, rev, i) => "pk-" + id + (rev ? "-r" + rev : "") + "-" + i;
+  return {
+    rev: Math.max(...src.map((s) => s[5] || 1)),
+    revised: src.filter((s) => s[5]).map(([id, , , , , rev, was = {}, wasName, wasWho]) => ({ group: "pk-" + id, rev, was, wasName, wasWho, since: Math.min(rev, ...Object.keys(was).map(Number)) })),
+    // Sections Alex dropped: what the band added there itself moves to `into`.
+    dropped: [{ group: "pk-alexvocals", rev: 5, into: "pk-pa", was: ["Vocal mic", "Cable bag"] }],
+    // Things that went to a section of their own, with their old and new names.
+    split: [
+      { group: "pk-caleb", rev: 8, into: "pk-calebamp", names: { "Bass amp": "Bass amp", "Bass amp power cable (IEC)": "Power cable (IEC)" } },
+      { group: "pk-alex", rev: 9, into: "pk-alexstands", names: { "Keyboard stand": "Keyboard stand" } },
+      { group: "pk-alexother", rev: 9, into: "pk-alexstands", names: { "Sax stand": "Sax stand" } },
+      { group: "pk-dan", rev: 9, into: "pk-alexstands", names: { "2 guitar stands": "4 guitar stands" } },
+      { group: "pk-pa", rev: 9, into: "pk-alexextra", names: { "Mic stands": "Mic stands" } }
+    ],
+    groups: src.map(([id, name, note, , who]) => ({ id: "pk-" + id, name, note, ...who ? { who } : {} })),
+    items: src.flatMap(([id, , , list, , rev]) => list.map((text, i) => ({ id: itemId(id, rev, i), group: "pk-" + id, text })))
+  };
+})();
+function packingRevised(p, starter) {
+  const from = p.rev || 1;
+  if (starter !== PACKING_STARTER || from >= PACKING_STARTER.rev) return p;
+  let { groups, items, order } = p;
+  const has = (id) => groups.some((g) => g.id === id);
+  const hadIn = (group) => {
+    const r = PACKING_STARTER.revised.find((x) => x.group === group);
+    return r && r.was[Math.max(...Object.keys(r.was).map(Number).filter((k) => k <= from))] || [];
+  };
+  const ours = (it, group, texts) => !it.only && it.id.indexOf(group + "-") === 0 && texts.includes(it.text);
+  const plain = (text) => text.trim().toLowerCase().replace(/s$/, "");
+  PACKING_STARTER.dropped.filter((d) => d.rev > from && has(d.group) && has(d.into)).forEach((d) => {
+    items = items.filter((it) => !(it.group === d.group && ours(it, d.group, d.was))).map((it) => it.group === d.group ? { ...it, group: d.into } : it);
+    groups = groups.filter((g) => g.id !== d.group);
+    if (order) order = Object.fromEntries(Object.entries(order).map(([v, ids]) => [v, ids.filter((x) => x !== d.group)]));
+  });
+  const splits = PACKING_STARTER.split.filter((d) => d.rev > from && has(d.group));
+  splits.forEach((d) => {
+    const texts = hadIn(d.group).filter((x) => d.names[x]);
+    items = items.map((it) => ours(it, d.group, texts) ? { ...it, text: d.names[it.text], group: it.group === d.group ? d.into : it.group } : it);
+  });
+  PACKING_STARTER.revised.filter((r) => r.rev > from).forEach((r) => {
+    const all = PACKING_STARTER.groups;
+    const n = all.findIndex((g) => g.id === r.group);
+    if (r.since > from && !has(r.group)) {
+      const at2 = (ids) => n ? ids.indexOf(all[n - 1].id) + 1 : 0;
+      const i2 = at2(groups.map((g) => g.id));
+      groups = [...groups.slice(0, i2), all[n], ...groups.slice(i2)];
+      if (order) order = Object.fromEntries(Object.entries(order).map(([v, ids]) => [v, [...ids.slice(0, at2(ids)), r.group, ...ids.slice(at2(ids))]]));
+    }
+    if (!has(r.group)) return;
+    if (r.wasName) groups = groups.map((g) => g.id === r.group && [].concat(r.wasName).includes(g.name) ? { ...g, name: all[n].name } : g);
+    if (r.wasWho !== void 0) groups = groups.map((g) => g.id === r.group && (g.who || "") === r.wasWho ? { ...g, who: all[n].who || "" } : g);
+    const next = PACKING_STARTER.items.filter((it) => it.group === r.group);
+    const nextTexts = next.map((it) => it.text);
+    let had = hadIn(r.group);
+    const renamed = {};
+    const cut = splits.filter((d) => d.group === r.group);
+    had = had.filter((x) => !cut.some((d) => d.names[x]));
+    if (had.length === next.length || from >= 5) had.forEach((x, i2) => {
+      if (nextTexts[i2] && !nextTexts.includes(x) && !had.includes(nextTexts[i2])) renamed[x] = nextTexts[i2];
+    });
+    items = items.map((it) => renamed[it.text] && ours(it, r.group, had) ? { ...it, text: renamed[it.text] } : it);
+    had = had.map((x) => renamed[x] || x);
+    const split = splits.filter((d) => d.into === r.group);
+    if (split.length) had = split.flatMap((d) => hadIn(d.group).map((x) => d.names[x]).filter(Boolean));
+    const mine = items.filter((it) => it.group === r.group);
+    const mark = (it) => split.length ? had.includes(it.text) : ours(it, r.group, had);
+    const keep = mine.filter((it) => !mark(it) || nextTexts.includes(it.text));
+    const fresh = next.filter((it) => !had.includes(it.text) && !mine.some((x) => !mark(x) && plain(x.text) === plain(it.text)));
+    const spots = mine.map((it) => mark(it) ? had.indexOf(it.text) : had.length);
+    let now;
+    if (spots.every((x, i2) => !i2 || spots[i2 - 1] <= x)) {
+      now = [...next.map((it) => fresh.includes(it) ? it : keep.find((x) => mark(x) && x.text === it.text)).filter(Boolean), ...keep.filter((it) => !mark(it))];
+    } else {
+      now = keep.slice();
+      fresh.forEach((it) => {
+        const before = nextTexts.slice(0, nextTexts.indexOf(it.text));
+        const i2 = now.reduce((last, x, k) => before.includes(x.text) ? k : last, -1);
+        now.splice(i2 === -1 ? now.length : i2 + 1, 0, it);
+      });
+    }
+    const at = items.findIndex((it) => it.group === r.group);
+    const rest = items.filter((it) => it.group !== r.group);
+    const i = at === -1 ? rest.length : items.slice(0, at).filter((it) => it.group !== r.group).length;
+    items = [...rest.slice(0, i), ...now, ...rest.slice(i)];
+  });
+  if (from < 6) order = void 0;
+  return { ...p, rev: PACKING_STARTER.rev, groups, items, order };
+}
+const BOOKING_STARTER = (() => {
+  const src = [
+    ["booking", "Booking", ["Venue name and location?", "Show date?", "Booking / promoter contact?", "Day-of-show contact and phone, if different?"]],
+    ["payment", "Payment", ["Guaranteed pay?", "Door cover split or percentage of bar sales?", "When are we paid? (Same night, a few days later)", "How are we paid? (Cash, check, Venmo)", "Guest list / comps? (If ticketed or cover charge)", "Food / drinks included?", "If tickets, any minimum sold?"]],
+    ["schedule", "Schedule", ["Load-in time?", "Soundcheck or line check? What time?", "Set time and length? (Break length, if any)"]],
+    ["sound", "Sound / Tech", ["House PA system provided?", "If there's a PA, what's in it? (How many floor monitors, etc.)", "House sound engineer provided?", "Mics / mic stands / DIs / cables provided?"]],
+    ["backline", "Backline", ["House drum kit provided?", "Will other bands share a backline drum kit?", "If sharing a kit, who provides it? (Usually the headliner)", "House bass amp provided?", "Will another band provide the bass amp?"]],
+    ["logistics", "Logistics", ["Best load-in entrance?", "Parking?", "Where can empty cases go during the show?"]],
+    ["other", "Other", ["W-9 / invoice / contract / other paperwork?", "Anything else we should know?"]]
+  ];
+  return {
+    v: 2,
+    groups: src.map(([id, name]) => ({ id: "bk-" + id, name, note: "" })),
+    items: src.flatMap(([id, , list]) => list.map((text, i) => ({ id: "bk-" + id + "-" + i, group: "bk-" + id, text })))
+  };
+})();
+const BOOKING_KINDS = {
+  "bk-booking-1": { fresh: true },
+  "bk-payment-0": { yn: true, fresh: true },
+  "bk-payment-1": { fresh: true },
+  "bk-payment-4": { fresh: true },
+  "bk-payment-5": { yn: true },
+  "bk-payment-6": { yn: true, fresh: true },
+  "bk-schedule-0": { fresh: true },
+  "bk-schedule-1": { fresh: true },
+  "bk-schedule-2": { fresh: true },
+  "bk-sound-0": { yn: true },
+  "bk-sound-2": { yn: true },
+  "bk-sound-3": { yn: true },
+  "bk-backline-0": { yn: true },
+  "bk-backline-1": { yn: true, fresh: true },
+  "bk-backline-2": { picks: ["Us", "Another band"], fresh: true },
+  "bk-backline-3": { yn: true },
+  "bk-backline-4": { yn: true, fresh: true },
+  "bk-other-0": { yn: true },
+  "bk-other-1": { yn: true, fresh: true }
+};
+const BOOKING_FOLLOWS = {
+  "bk-sound-1": ["bk-sound-0", "No"],
+  "bk-backline-1": ["bk-backline-0", "Yes"],
+  "bk-backline-2": ["bk-backline-1", "No"],
+  "bk-backline-4": ["bk-backline-3", "Yes"]
+};
+const BOOKING_PACKS = [
+  { is: (it) => it.group === "pk-pa" || it.group === "pk-alexextra" && it.id.indexOf("pk-") === 0, house: "bk-sound-0", whole: (it) => it.group === "pk-pa", ask: (pick) => pick("bk-sound-0") },
+  { is: (it) => it.group === "pk-fullkit", house: "bk-backline-0", ask: (pick) => pick("bk-backline-0") === "Yes" || pick("bk-backline-1") === "Yes" && pick("bk-backline-2") === "Another band" ? "Yes" : pick("bk-backline-0") },
+  { is: (it) => it.group === "pk-calebamp" || /\bbass amp\b/i.test(it.text), house: "bk-backline-3", whole: (it) => !/\b(cables?|cords?|power|iec)\b/i.test(it.text), ask: (pick) => pick("bk-backline-3") === "Yes" || pick("bk-backline-4") === "Yes" ? "Yes" : pick("bk-backline-3") }
+];
+function bookingKind(it) {
+  const k = { ...BOOKING_KINDS[it.id] || {}, ...it.yn !== void 0 ? { yn: it.yn, picks: null } : {} };
+  return { yn: !!k.yn, fresh: it.fresh !== void 0 ? it.fresh : !!k.fresh, picks: k.picks || (k.yn ? ["Yes", "No"] : []) };
+}
+function answerParts(text, picks) {
+  const t = String(text || "");
+  const pick = (picks || []).find((p) => t.toLowerCase().startsWith(p.toLowerCase()) && /^(?:$|\s*[,.:;]|\s+-\s)/.test(t.slice(p.length)));
+  return pick ? { pick, more: t.slice(pick.length).replace(/^\s*[,.:;-]?\s*/, "") } : { pick: "", more: t };
+}
+function bookingPick(answers, id) {
+  return answers[id] ? answerParts(answers[id].text, bookingKind({ id }).picks).pick : "";
+}
+function venueKey(text) {
+  const words = String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/['\u2018\u2019`.]/g, "").replace(/&/g, " and ").split(/[^a-z0-9]+/).filter(Boolean);
+  if (words.length > 1 && words[0] === "the") words.shift();
+  return words.join("");
+}
+const VENUE_SPELLING = { beumonts: "Beaumont's" };
+const VENUE_SAME = { beumonts: "beaumonts", holdingcompany: "thc" };
+function venuePlaceKey(place) {
+  return VENUE_SAME[place] || place;
+}
+const VENUE_FACTS = {
+  beaumonts: { date: "2026-12-12", answers: { "bk-sound-0": "Yes", "bk-sound-2": "Yes", "bk-backline-0": "No", "bk-backline-3": "No" } },
+  thc: { date: "", answers: { "bk-backline-3": "Yes" } },
+  // no one show it's from
+  roxy: { date: "2026-08-29", answers: { "bk-sound-0": "Yes", "bk-sound-2": "Yes", "bk-backline-0": "No", "bk-backline-3": "No" } }
+};
+function splitShowName(name) {
+  const text = String(name || "").trim();
+  const m = /^(.+?)\s+(?:with\s+|w\/\s*|w\s+)(\S[\s\S]*)$/i.exec(text);
+  return m ? { venue: m[1].trim(), with: m[2].trim() } : { venue: text, with: "" };
+}
+function showNameFrom(venue, withText) {
+  const v = String(venue || "").trim(), w = String(withText || "").trim();
+  return v && w ? v + " with " + w : v;
+}
+function showVenue(show, venues) {
+  const name = show.venue || show.name || "";
+  const saved = (venues && venues.shows || {})[show.id];
+  if (saved && saved.name === name) return { venue: saved.venue, with: saved.with || "", place: venuePlaceKey(saved.place || venueKey(saved.venue)) };
+  const parts = splitShowName(name);
+  return { ...parts, place: placeOfVenue(parts.venue, venues) };
+}
+function placeOfVenue(venue, venues) {
+  const key = venueKey(venue);
+  const saved = Object.values(venues && venues.shows || {}).filter((x) => x && venueKey(x.venue) === key && x.place);
+  saved.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+  return venuePlaceKey(saved.length ? saved[0].place : key);
+}
+function venuesWith(venues, showId, { venue, with: withText, place, name, date }) {
+  const all = venues && venues.shows || {};
+  const next = { venue: venue.trim(), with: (withText || "").trim(), place: place || placeOfVenue(venue, venues), name, date: date || "" };
+  if (stableStringify(all[showId]) === stableStringify(next)) return venues;
+  return { ...venues || {}, shows: { ...all, [showId]: next } };
+}
+function showPlaces(shows, venues) {
+  const have = new Set(shows.map((s) => s.id));
+  const gone = Object.entries(venues && venues.shows || {}).filter(([id, x]) => x && !have.has(id));
+  return [
+    ...shows.map((s) => ({ id: s.id, date: String(s.date || "").slice(0, 10), ...showVenue(s, venues) })),
+    ...gone.map(([id, x]) => ({ id, date: String(x.date || "").slice(0, 10), venue: x.venue, with: x.with || "", place: venuePlaceKey(x.place || venueKey(x.venue)) }))
+  ].filter((x) => x.place);
+}
+function venueList(shows, venues, exceptId) {
+  const out = [];
+  showPlaces(shows, venues).filter((x) => x.id !== exceptId).sort((a, b) => b.date.localeCompare(a.date)).forEach((x) => {
+    const venue = VENUE_SPELLING[venueKey(x.venue)] || x.venue;
+    let at = out.find((o) => o.place === x.place);
+    if (!at) out.push(at = { place: x.place, venue, keys: Object.keys(VENUE_SAME).filter((k) => VENUE_SAME[k] === x.place) });
+    [venueKey(venue), venueKey(x.venue)].forEach((k) => {
+      if (!at.keys.includes(k)) at.keys.push(k);
+    });
+  });
+  return out;
+}
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+function venuesAlike(a, b) {
+  const x = venueKey(a), y = venueKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const initials = (t) => {
+    const w = String(t).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    return w.length > 1 ? w.map((c) => c[0]).join("") : "";
+  };
+  if (initials(a) === y || initials(b) === x) return true;
+  const short = Math.min(x.length, y.length);
+  if (short >= 4 && (x.startsWith(y) || y.startsWith(x))) return true;
+  return short >= 5 && editDistance(x, y) <= 2;
+}
+function earlierShowsHere(show, shows, venues) {
+  const { place } = showVenue(show, venues);
+  const date = String(show.date || "").slice(0, 10);
+  return showPlaces(shows, venues).filter((x) => x.id !== show.id && x.place === place && x.date && (!date || x.date < date)).sort((a, b) => a.date.localeCompare(b.date));
+}
+function bookingAnswers(booking, show, earlier, times, facts) {
+  const list = packingWithList(booking, BOOKING_STARTER);
+  const said = (id) => (list.answers || {})[id] || {};
+  const mine = said(show.id), checks = (list.checks || {})[show.id] || {};
+  const auto = {};
+  const day = showDateParts(show.date);
+  if (day) auto["bk-booking-1"] = formatSetlistDate(show.date);
+  if (times && times.startMin != null) {
+    const at = (m) => {
+      const h2 = Math.floor(m / 60) % 24;
+      return (h2 + 11) % 12 + 1 + ":" + String(m % 60).padStart(2, "0") + (h2 < 12 ? " AM" : " PM");
+    };
+    auto["bk-schedule-2"] = at(times.startMin) + (times.lengthMin != null ? " to " + at(times.startMin + times.lengthMin) : "");
+  }
+  const out = {};
+  list.items.forEach((it) => {
+    if (it.only && it.only !== show.id) return;
+    if (mine[it.id]) {
+      out[it.id] = { text: mine[it.id], from: "show" };
+      return;
+    }
+    if (checks[it.id]) {
+      out[it.id] = { text: "", from: "check" };
+      return;
+    }
+    if (auto[it.id]) {
+      out[it.id] = { text: auto[it.id], from: "auto" };
+      return;
+    }
+    if (bookingKind(it).fresh) return;
+    for (let i = earlier.length - 1; i >= 0; i--) {
+      const text = said(earlier[i].id)[it.id];
+      if (text) {
+        out[it.id] = { text, from: "last", date: earlier[i].date };
+        return;
+      }
+    }
+    if (facts && facts.answers[it.id]) out[it.id] = { text: facts.answers[it.id], from: "last", date: facts.date };
+  });
+  return out;
+}
+function venueAlways(show, place, ids, off, packing, answers) {
+  const all = packingWithList(packing).items.filter((it) => !it.only);
+  const rules = off && show.date ? BOOKING_PACKS.filter((r) => {
+    const need = all.filter((it) => r.is(it) && (!r.whole || r.whole(it)));
+    return need.length && need.every((it) => ids.includes(it.id));
+  }) : [];
+  const covered = all.filter((it) => rules.some((r) => r.is(it))).map((it) => it.id);
+  const was = { venues: ((packing || {}).venues || {})[place] || {}, skip: ((packing || {}).skip || {})[show.id] || {} };
+  const back = (now, then, list) => {
+    const out = { ...now || {} };
+    list.forEach((id) => {
+      if (then[id] !== void 0) out[id] = then[id];
+      else delete out[id];
+    });
+    return out;
+  };
+  return {
+    undo: {
+      packing: (prev) => {
+        const p = packingWithList(prev);
+        return { ...p, venues: { ...p.venues || {}, [place]: back((p.venues || {})[place], was.venues, ids.concat(covered)) }, skip: { ...p.skip || {}, [show.id]: back((p.skip || {})[show.id], was.skip, ids) } };
+      },
+      booking: rules.length ? (prev) => {
+        const p = packingWithList(prev, BOOKING_STARTER);
+        const said = Object.fromEntries(rules.map((r) => r.house).filter((id) => answers[id] && answers[id].from === "show").map((id) => [id, answers[id].text]));
+        return { ...p, answers: { ...p.answers || {}, [show.id]: back((p.answers || {})[show.id], said, rules.map((r) => r.house)) } };
+      } : null
+    },
+    packing: (prev) => {
+      const p = packingWithList(prev);
+      const here = { ...(p.venues || {})[place] || {} };
+      ids.concat(covered).forEach((id) => {
+        if (covered.includes(id)) delete here[id];
+        else here[id] = off;
+      });
+      const mine = { ...(p.skip || {})[show.id] || {} };
+      const marked = (id) => ["checks", "packed"].some((f) => ((p[f] || {})[show.id] || {})[id]);
+      ids.forEach((id) => {
+        if (marked(id)) mine[id] = off;
+        else delete mine[id];
+      });
+      return { ...p, venues: { ...p.venues || {}, [place]: here }, skip: { ...p.skip || {}, [show.id]: mine } };
+    },
+    booking: rules.length ? (prev) => {
+      const p = packingWithList(prev, BOOKING_STARTER);
+      const mine = { ...(p.answers || {})[show.id] || {} };
+      rules.forEach((r) => {
+        const a = answers[r.house];
+        mine[r.house] = a && bookingPick(answers, r.house) === "Yes" ? a.text : "Yes";
+      });
+      return { ...p, answers: { ...p.answers || {}, [show.id]: mine } };
+    } : null
+  };
+}
+function showVenueMemory(show, shows, venues, booking, packing, times) {
+  const earlier = earlierShowsHere(show, shows, venues);
+  const known = VENUE_FACTS[showVenue(show, venues).place];
+  const day = String(show.date || "").slice(0, 10);
+  const answers = bookingAnswers(booking, show, earlier, times, known && (!day || day > known.date) ? known : null);
+  const notNeeded = {};
+  const place = showVenue(show, venues).place;
+  const always = ((packing || {}).venues || {})[place] || {};
+  packingWithList(packing).items.forEach((it) => {
+    const rule = BOOKING_PACKS.find((r) => r.is(it));
+    if (always[it.id] === true) notNeeded[it.id] = "venue";
+    else if (always[it.id] !== false && rule && rule.ask((id) => bookingPick(answers, id)) === "Yes") notNeeded[it.id] = "booking";
+  });
+  const list = packingWithList(booking, BOOKING_STARTER);
+  const skip = bookingSkips(list, show.id, answers);
+  const left = list.items.filter((it) => (!it.only || it.only === show.id) && list.groups.some((g) => g.id === it.group) && !skip[it.id] && (!answers[it.id] || answers[it.id].from === "last")).length;
+  return { venue: showVenue(show, venues).venue, place, answers, notNeeded, left };
+}
+function bookingSkips(list, showId, answers) {
+  const out = { ...(list.skip || {})[showId] || {} };
+  Object.keys(BOOKING_FOLLOWS).forEach((id) => {
+    const [first, settles] = BOOKING_FOLLOWS[id];
+    if (out[id] === void 0 && !((list.answers || {})[showId] || {})[id] && (out[first] || bookingPick(answers, first) === settles)) out[id] = true;
+  });
+  return out;
+}
+function venueQuestion(value, list, was) {
+  const key = venueKey(value.venue);
+  if (!key || list.some((x) => x.keys.includes(key))) return null;
+  return list.find((x) => venuesAlike(x.venue, value.venue)) || list.find((x) => x.place === was) || null;
+}
+function VenueFields({ value, list, was, autoFocus, onChange, onEnter }) {
+  const [typing, setTyping] = useState(false);
+  const blurT = useRef(0);
+  useEffect(() => () => clearTimeout(blurT.current), []);
+  const venueRef = useRef(null);
+  const withRef = useRef(null);
+  useLayoutEffect(() => {
+    if (autoFocus && venueRef.current) venueRef.current.focus();
+  }, []);
+  const key = venueKey(value.venue);
+  const exact = list.find((x) => x.keys.includes(key));
+  const ask = venueQuestion(value, list, was);
+  const picks = !typing || exact && venueKey(exact.venue) === key ? [] : list.filter((x) => !key || x !== ask && x.keys.some((k) => k.includes(key))).slice(0, 5);
+  const rowSt = { display: "flex", alignItems: "center", gap: 12, minHeight: 44, padding: "0 14px" };
+  const label = { fontFamily: "var(--body)", fontSize: 16, fontWeight: 500, color: "var(--text)", whiteSpace: "nowrap" };
+  const field = { background: "none", border: "none", outline: "none", color: "var(--text)", fontFamily: "var(--body)", fontSize: 16, textAlign: "right", minWidth: 0, flex: 1, padding: "11px 0" };
+  const line = { borderTop: "0.5px solid var(--line)" };
+  const keep = (e) => e.preventDefault();
+  return /* @__PURE__ */ h("div", { "data-venue-fields": "" }, /* @__PURE__ */ h("label", { style: rowSt }, /* @__PURE__ */ h("span", { style: label }, "Venue"), /* @__PURE__ */ h(
+    "input",
+    {
+      ref: venueRef,
+      value: value.venue,
+      "aria-label": "Venue",
+      enterKeyHint: "next",
+      autoCapitalize: "words",
+      autoCorrect: "off",
+      spellCheck: false,
+      autoComplete: "off",
+      onFocus: () => {
+        clearTimeout(blurT.current);
+        setTyping(true);
+      },
+      onBlur: () => {
+        blurT.current = setTimeout(() => setTyping(false), 300);
+      },
+      onChange: (e) => onChange({ ...value, venue: e.target.value, place: "" }),
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          withRef.current.focus();
+        }
+      },
+      style: field
+    }
+  )), picks.map((x) => /* @__PURE__ */ h(
+    "button",
+    {
+      key: x.place,
+      type: "button",
+      "data-venue-pick": "",
+      onMouseDown: keep,
+      onClick: () => {
+        onChange({ ...value, venue: x.venue, place: x.place });
+        withRef.current.focus();
+      },
+      style: { ...rowSt, ...line, width: "100%", background: "none", border: "none", borderTop: line.borderTop, justifyContent: "flex-end", color: "var(--gold)", fontFamily: "var(--body)", fontSize: 16, cursor: "pointer" }
+    },
+    x.venue
+  )), ask && /* @__PURE__ */ h("div", { "data-venue-same": "", style: { ...rowSt, ...line, flexWrap: "wrap", padding: "8px 14px" } }, /* @__PURE__ */ h("span", { style: { ...label, flex: 1, whiteSpace: "normal", fontWeight: 400, color: "var(--dim)" } }, "Same place as ", ask.venue, "?"), [["Yes", ask.place], ["No", key]].map(([t, place]) => /* @__PURE__ */ h("button", { key: t, type: "button", "aria-pressed": value.place === place, onMouseDown: keep, onClick: () => onChange({ ...value, place }), style: { ...styles.bookPick, ...value.place === place ? styles.bookPickOn : {} } }, t))), /* @__PURE__ */ h("label", { style: { ...rowSt, ...line } }, /* @__PURE__ */ h("span", { style: label }, "With"), /* @__PURE__ */ h(
+    "input",
+    {
+      ref: withRef,
+      value: value.with,
+      "aria-label": "With",
+      placeholder: "Other bands (optional)",
+      enterKeyHint: "done",
+      autoCapitalize: "words",
+      autoCorrect: "off",
+      spellCheck: false,
+      autoComplete: "off",
+      onChange: (e) => onChange({ ...value, with: e.target.value }),
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (onEnter) onEnter();
+          else e.target.blur();
+        }
+      },
+      style: field
+    }
+  )));
+}
+function packingWithList(p, starter = PACKING_STARTER) {
+  if (starter.v && p && Array.isArray(p.items) && Array.isArray(p.groups) && !(p.v >= starter.v)) {
+    const more = starter.items.filter((it) => ["bk-backline-3", "bk-backline-4"].includes(it.id) && !p.items.some((x) => x.id === it.id));
+    p = { ...p, v: starter.v, items: [...p.items, ...more] };
+  }
+  return p && Array.isArray(p.groups) && Array.isArray(p.items) ? packingRevised(p, starter) : { ...starter.rev ? { rev: starter.rev } : {}, checks: {}, ...p || {}, groups: starter.groups, items: starter.items };
+}
+function packingTicked(p, showId, ids, on, field, starter) {
+  const f = field || "checks";
+  const cur = packingWithList(p, starter);
+  const mine = { ...(cur[f] || {})[showId] || {} };
+  ids.forEach((id) => {
+    if (on) mine[id] = true;
+    else delete mine[id];
+  });
+  return { ...cur, [f]: { ...cur[f] || {}, [showId]: mine } };
+}
+function packingMarks(p, showId, was, ids, starter) {
+  const cur = packingWithList(p, starter);
+  const out = { ...cur };
+  Object.keys(was).forEach((f) => {
+    const mine = { ...(cur[f] || {})[showId] || {} };
+    ids[f].forEach((id) => {
+      if (was[f][id] !== void 0) mine[id] = was[f][id];
+      else delete mine[id];
+    });
+    out[f] = { ...cur[f] || {}, [showId]: mine };
+  });
+  return out;
+}
+const PACKING_PEOPLE = ["view1", "view4", "view2", "view3"];
+const PACKING_ROLES = { view1: "Guitar, Keys, Sax", view4: "Guitar, Merch", view2: "Drums", view3: "Bass" };
+function packingGroupsFor(p, viewId) {
+  const order = (p.order || {})[viewId];
+  if (order) {
+    const at = (g) => {
+      const i = order.indexOf(g.id);
+      return i === -1 ? order.length : i;
+    };
+    return p.groups.slice().sort((a, b) => at(a) - at(b));
+  }
+  const rank = (g) => !g.who ? 9 : g.who === viewId ? -1 : PACKING_PEOPLE.indexOf(g.who);
+  return p.groups.slice().sort((a, b) => rank(a) - rank(b));
+}
+function packingBlocks(groups, views) {
+  const nameOfWho = (who) => who && views && views[who] ? views[who].name : "";
+  const blocks = [];
+  groups.forEach((g) => {
+    const name = nameOfWho(g.who);
+    const key = name ? "p:" + g.who : "g:" + g.id;
+    const at = blocks.find((b) => b.key === key);
+    if (at) at.groups.push(g);
+    else blocks.push({ key, who: name ? g.who : "", name, role: name ? PACKING_ROLES[g.who] || "" : "", person: key[0] === "p", groups: [g] });
+  });
+  return blocks;
+}
+function packingReordered(blocks, seen) {
+  const sorted = (list, key) => {
+    const here = new Set(list.map(key));
+    const moved = seen.filter((k) => here.has(k));
+    const on = new Set(moved);
+    return list.map((x) => on.has(key(x)) ? list.find((y) => key(y) === moved[0] && moved.shift()) : x);
+  };
+  return sorted(blocks, (b) => b.key).flatMap((b) => sorted(b.groups, (g) => "g:" + g.id)).map((g) => g.id);
+}
+function packingMoved(p, id, groupId, after) {
+  const it = p.items.find((x) => x.id === id);
+  if (!it || !p.groups.some((g) => g.id === groupId)) return p;
+  const rest = p.items.filter((x) => x.id !== id);
+  const there = rest.filter((x) => x.group === groupId);
+  let at = rest.length;
+  if (after === null && there.length) at = rest.indexOf(there[0]);
+  else if (after) {
+    const i = rest.findIndex((x) => x.id === after);
+    if (i !== -1) at = i + 1;
+  }
+  return { ...p, items: [...rest.slice(0, at), { ...it, group: groupId }, ...rest.slice(at)] };
+}
+function packingPutBack(list, before, lost) {
+  const out = list.slice();
+  before.forEach((x, i) => {
+    if (!lost(x) || out.some((o) => o.id === x.id)) return;
+    let at = 0;
+    for (let j = i - 1; j >= 0 && !at; j--) at = out.findIndex((o) => o.id === before[j].id) + 1;
+    out.splice(at, 0, x);
+  });
+  return out;
+}
+function PackSwipe({ id, top, packed, onMenu, children }) {
+  return /* @__PURE__ */ h("div", { "data-dnd": id.slice(0, 2) === "g:" ? "header" : "song", "data-top": top ? "" : void 0, "data-id": id, "data-set": id, className: "sl-wrap", style: styles.packSwipe }, /* @__PURE__ */ h("div", { "data-under": "l", style: { ...styles.swipeUnderL, borderRadius: 0 } }, /* @__PURE__ */ h(Icon, { name: "check", size: 15, color: "var(--bg)" }), packed ? "Not packed" : "Packed"), /* @__PURE__ */ h("div", { "data-under": "r", style: { ...styles.swipeUnderR, ...styles.packUnderR } }, /* @__PURE__ */ h("span", { style: styles.swipeRemoveLabel }, "Not needed")), /* @__PURE__ */ h("div", { "data-row": "", className: "sl-row", style: styles.packSwipeRow, onContextMenu: (e) => {
+    if (e.target.tagName === "INPUT") return;
+    e.preventDefault();
+    onMenu(id);
+  } }, children));
+}
+function PackedBadge() {
+  return /* @__PURE__ */ h("span", { style: styles.packBadge, "data-packed": "" }, /* @__PURE__ */ h(Icon, { name: "check", size: 12, color: "var(--bg)" }), "Packed");
+}
+function PackCheck({ state, label, onToggle, disabled }) {
+  return /* @__PURE__ */ h("button", { type: "button", role: "checkbox", "aria-checked": state === "some" ? "mixed" : state === "all", "aria-label": label, disabled, onClick: onToggle, style: { ...styles.packCheckBtn, opacity: disabled ? 0.35 : 1 } }, /* @__PURE__ */ h("span", { style: { ...styles.remCheck, marginTop: 0, ...state !== "none" ? styles.remCheckOn : {} } }, state === "all" && /* @__PURE__ */ h("span", { style: styles.remCheckDot }), state === "some" && /* @__PURE__ */ h("span", { style: styles.packCheckDash })));
+}
+function PackAddRow({ placeholder, inputRef, canOnly, onAdd, onDone }) {
+  const [text, setText] = useState("");
+  const [only, setOnly] = useState(false);
+  const live = useRef({});
+  live.current = { text, only, onAdd };
+  function commit() {
+    const { text: t, only: o, onAdd: add } = live.current;
+    if (!t.trim()) return false;
+    live.current.text = "";
+    setText("");
+    add(t.trim(), o);
+    return true;
+  }
+  useEffect(() => () => {
+    const { text: t, only: o, onAdd: add } = live.current;
+    if (t.trim()) add(t.trim(), o);
+  }, []);
+  const chip = (on, label, val) => /* @__PURE__ */ h("button", { type: "button", "aria-pressed": on, onMouseDown: (e) => e.preventDefault(), onClick: () => setOnly(val), style: { ...styles.remChip, ...on ? styles.remChipGold : {} } }, label);
+  return /* @__PURE__ */ h("div", { style: styles.packAddBox, "data-dnd": "other", "data-nogesture": "", "data-pack-adding": "" }, /* @__PURE__ */ h(
+    "input",
+    {
+      ref: inputRef,
+      value: text,
+      placeholder,
+      "aria-label": placeholder,
+      enterKeyHint: "next",
+      onChange: (e) => setText(e.target.value),
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (!commit()) e.target.blur();
+        }
+      },
+      onBlur: onDone,
+      style: styles.remInput
+    }
+  ), canOnly && /* @__PURE__ */ h("div", { style: styles.remChips }, chip(!only, "Every show", false), chip(only, "Only this show", true)));
+}
+function PackRename({ value, label, inputRef, allowEmpty, onSave, onDone, style }) {
+  const [draft, setDraft] = useState(value || "");
+  return /* @__PURE__ */ h(
+    "input",
+    {
+      ref: inputRef,
+      "data-nogesture": "",
+      value: draft,
+      "aria-label": label,
+      placeholder: label,
+      enterKeyHint: "done",
+      onChange: (e) => {
+        setDraft(e.target.value);
+        if (allowEmpty || e.target.value.trim()) onSave(e.target.value);
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter") e.target.blur();
+      },
+      onBlur: onDone,
+      style: { ...styles.remInput, ...style }
+    }
+  );
+}
+function BookingInput({ value, label, inputRef, onSave, onDone }) {
+  const [draft, setDraft] = useState(value || "");
+  const box = useRef(null);
+  useLayoutEffect(() => {
+    const t = box.current;
+    if (t) {
+      t.style.height = "auto";
+      t.style.height = t.scrollHeight + "px";
+    }
+  }, [draft]);
+  return /* @__PURE__ */ h(
+    "textarea",
+    {
+      ref: (el) => {
+        box.current = el;
+        inputRef(el);
+      },
+      rows: 1,
+      "data-nogesture": "",
+      value: draft,
+      "aria-label": label,
+      placeholder: label,
+      enterKeyHint: "done",
+      onClick: (e) => e.stopPropagation(),
+      onChange: (e) => {
+        setDraft(e.target.value);
+        onSave(e.target.value);
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.target.blur();
+        }
+      },
+      onBlur: onDone,
+      style: { ...styles.remInput, color: "var(--gold)", resize: "none", overflow: "hidden" }
+    }
+  );
+}
+function PackingScreen({ kind, packing, show, viewId, views, memory, onChange, onBooking, onClose }) {
+  const booking = kind === "booking";
+  const starter = booking ? BOOKING_STARTER : PACKING_STARTER;
+  const { swipeX, swiping, handleSwipeStart } = useSwipeToClose(onClose);
+  const [mode, setMode] = useState("pack");
+  const [closed, setClosed] = useState({});
+  const [showHidden, setShowHidden] = useState(false);
+  const [onlyLeft, setOnlyLeft] = useState(null);
+  const [menu, setMenu] = useState(null);
+  const [undo, setUndo] = useState(null);
+  const typing = useTodoTyping();
+  const ready = packing !== void 0;
+  const list = packingWithList(packing, starter);
+  const groups = packingGroupsFor(list, viewId);
+  const blocks = packingBlocks(groups, booking ? null : views);
+  const [fold, setFold] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(PREF_PACK_FOLD_KEY)) || {};
+    } catch (e) {
+      return {};
+    }
+  });
+  const foldKey = (who) => viewId + ":" + who + (mode === "out" ? ":out" : "");
+  const isFolded = (who) => fold[foldKey(who)] !== void 0 ? fold[foldKey(who)] : who !== viewId;
+  const setFolded = (who, on) => {
+    const next = { ...fold, [foldKey(who)]: on };
+    setFold(next);
+    try {
+      localStorage.setItem(PREF_PACK_FOLD_KEY, JSON.stringify(next));
+    } catch (e) {
+    }
+  };
+  const showId = show ? show.id : "none";
+  const loadOut = mode === "out";
+  const field = loadOut ? "out" : "checks";
+  const marksOf = (f) => (list[f] || {})[showId] || {};
+  const packed = marksOf("packed");
+  const answers = booking ? memory ? memory.answers : bookingAnswers(packing, show || { id: showId }, [], null) : {};
+  const ticks = booking ? Object.fromEntries(Object.keys(answers).filter((id) => answers[id].from !== "last").map((id) => [id, true])) : marksOf(field);
+  const offByVenue = !booking && memory && memory.notNeeded || {};
+  const ownSkip = marksOf("skip");
+  const skip = booking ? bookingSkips(list, showId, answers) : { ...ownSkip };
+  const byVenue = {};
+  Object.keys(offByVenue).forEach((id) => {
+    if (ownSkip[id] === void 0 && !marksOf("checks")[id] && !marksOf("packed")[id]) {
+      skip[id] = true;
+      byVenue[id] = offByVenue[id];
+    }
+  });
+  const [asking, setAsking] = useState(true);
+  const kept = useRef(/* @__PURE__ */ new Set());
+  const mine = list.items.filter((it) => (!it.only || it.only === showId) && list.groups.some((g) => g.id === it.group));
+  const needed = mine.filter((it) => !skip[it.id]);
+  const doneCount = needed.filter((it) => ticks[it.id]).length;
+  const packedCount = loadOut ? 0 : needed.filter((it) => packed[it.id] && !ticks[it.id]).length;
+  const leftCount = needed.length - doneCount - packedCount;
+  const confirmIds = needed.filter((it) => answers[it.id] && answers[it.id].from === "last").map((it) => it.id);
+  const askCount = leftCount - confirmIds.length;
+  if (booking && ready) needed.forEach((it) => {
+    if (!ticks[it.id]) kept.current.add(it.id);
+  });
+  const started = (loadOut ? ["out"] : ["checks", "packed", "skip", "answers"]).some((f) => Object.keys(marksOf(f)).length > 0);
+  const totals = booking ? leftCount ? [askCount ? askCount + " to ask" : "", confirmIds.length ? confirmIds.length + " to confirm" : ""].filter(Boolean).join(" \xB7 ") : "Everything's answered" : loadOut ? doneCount + " loaded" : packedCount + " packed \xB7 " + doneCount + " in the car";
+  const notIn = needed.filter((it) => !ticks[it.id]);
+  const leftView = !booking && !!onlyLeft;
+  const inLeftView = (it) => !leftView || !ticks[it.id] || onlyLeft.has(it.id);
+  const edit = (fn) => onChange((p) => fn(packingWithList(p, starter)));
+  const mark = (ids, on, f) => onChange((p) => packingTicked(p, showId, ids, on, f, starter));
+  const answer = (texts) => edit((p) => {
+    const mine2 = { ...(p.answers || {})[showId] || {} };
+    const checks = { ...(p.checks || {})[showId] || {} };
+    Object.keys(texts).forEach((id) => {
+      if (texts[id].trim()) mine2[id] = texts[id];
+      else delete mine2[id];
+      delete checks[id];
+    });
+    return { ...p, answers: { ...p.answers || {}, [showId]: mine2 }, checks: { ...p.checks || {}, [showId]: checks } };
+  });
+  const setSkip = (ids, on) => edit((p) => {
+    const mine2 = { ...(p.skip || {})[showId] || {} };
+    ids.forEach((id) => {
+      mine2[id] = on;
+    });
+    return { ...p, skip: { ...p.skip || {}, [showId]: mine2 } };
+  });
+  const offerUndo = (msg, run) => setUndo({ toast: { id: uid(), msg }, run });
+  const isGroup = (id) => id.slice(0, 2) === "g:";
+  const idsOf = (id) => mine.filter((it) => isGroup(id) ? it.group === id.slice(2) : it.id === id).map((it) => it.id);
+  const thing = (id) => isGroup(id) ? list.groups.find((g) => "g:" + g.id === id) : list.items.find((it) => it.id === id);
+  const nameOf = (id) => {
+    const t = thing(id);
+    return t && (t.name || t.text) || "Item";
+  };
+  function tapCircle(id, ids, name) {
+    const on = !ids.every((x) => ticks[x]);
+    const was = { [field]: marksOf(field) };
+    mark(ids, on, field);
+    if ((name || isGroup(id)) && !booking) offerUndo((name || nameOf(id)) + (loadOut ? on ? " loaded" : " not loaded" : on ? " in the car" : " not in the car"), () => onChange((p) => packingMarks(p, showId, was, { [field]: ids }, starter)));
+  }
+  const packIds = (id) => booking ? [] : idsOf(id).filter((x) => !ticks[x] && !skip[x]);
+  const allMarked = (ids) => ids.every((x) => packed[x]);
+  function flipPacked(id) {
+    const ids = packIds(id);
+    const on = !allMarked(ids);
+    const was = { packed: marksOf("packed") };
+    mark(ids, on, "packed");
+    if (isGroup(id)) offerUndo(nameOf(id) + (on ? " packed" : " not packed"), () => onChange((p) => packingMarks(p, showId, was, { packed: ids }, starter)));
+  }
+  const venueIds = (ids) => !booking && show && memory && memory.place && onBooking ? ids.filter((x) => mine.some((it) => it.id === x && !it.only)) : [];
+  function hide(id) {
+    const ids = idsOf(id).filter((x) => !skip[x]);
+    if (venueIds(ids).length) setMenu({ id, off: ids });
+    else hideNow(id, ids);
+  }
+  function hideNow(id, ids) {
+    const was = { skip: ownSkip };
+    setSkip(ids, true);
+    offerUndo(nameOf(id) + " not needed this show", () => onChange((p) => packingMarks(p, showId, was, { skip: ids }, starter)));
+  }
+  function always(id, ids, off) {
+    const own = ids.filter((x) => !venueIds(ids).includes(x));
+    const v = venueAlways(show, memory.place, venueIds(ids), off, list, memory.answers);
+    onChange((p) => {
+      const next = v.packing(p);
+      return own.length ? packingMarks(next, showId, { skip: Object.fromEntries(own.map((x) => [x, off])) }, { skip: own }, starter) : next;
+    });
+    if (v.booking) onBooking(v.booking);
+    offerUndo(nameOf(id) + (off ? ": never needed at " : ": always needed at ") + memory.venue, () => {
+      onChange((p) => {
+        const next = v.undo.packing(p);
+        return own.length ? packingMarks(next, showId, { skip: ownSkip }, { skip: own }, starter) : next;
+      });
+      if (v.undo.booking) onBooking(v.undo.booking);
+    });
+  }
+  function putBack(x) {
+    const id = x.group ? "g:" + x.id : x.id;
+    if (venueIds(x.ids).some((i) => offByVenue[i])) setMenu({ id, back: x.ids });
+    else setSkip(x.ids, false);
+  }
+  const scrollRef = useRef(null);
+  const canSwipe = !swiping && !loadOut;
+  useListGestures(scrollRef, {
+    canDrag: () => !booking && !loadOut && !leftView,
+    canDragHeader: !leftView,
+    headerActs: true,
+    gap: 14,
+    onDrop: (ids, seq, kind2) => {
+      if (kind2 !== "header") {
+        const i = seq.findIndex((x) => x.id === ids[0]);
+        const head = seq.slice(0, i).reverse().find((x) => x.kind === "header") || seq.find((x) => x.kind === "header");
+        const above = seq.slice(0, i).reverse().find((x) => x.kind !== "other");
+        const block = blocks.find((b) => b.key === head.set);
+        moveWithUndo(ids[0], block ? block.groups[0].id : head.set.slice(2), above && above.kind === "song" ? above.id : null);
+        return;
+      }
+      const next = packingReordered(blocks, seq.filter((x) => x.kind === "header").map((x) => x.set));
+      edit((p) => ({ ...p, order: { ...p.order || {}, [viewId]: next } }));
+    },
+    canSwipeRight: (id) => canSwipe && packIds(id).length > 0,
+    canSwipeLeft: (id) => canSwipe && idsOf(id).length > 0,
+    onSwipeRight: flipPacked,
+    onSwipeLeft: hide,
+    onHold: (id) => setMenu(id && id.slice(0, 2) !== "p:" ? { id } : null)
+  });
+  function reset() {
+    const was = {}, ids = {};
+    (loadOut ? ["out"] : booking ? ["checks", "skip", "answers"] : ["checks", "packed", "skip"]).forEach((f) => {
+      was[f] = marksOf(f);
+      ids[f] = Object.keys(was[f]);
+    });
+    onChange((p) => packingMarks(p, showId, Object.fromEntries(Object.keys(was).map((f) => [f, {}])), ids, starter));
+    setClosed({});
+    offerUndo(booking ? "Booking checklist reset" : loadOut ? "Load out reset" : "Packing list reset", () => onChange((p) => packingMarks(p, showId, was, ids, starter)));
+  }
+  function remove(id) {
+    const gid = isGroup(id) ? id.slice(2) : null;
+    const name = nameOf(id);
+    const before = list;
+    const lostGroup = (g) => g.id === gid;
+    const lostItem = (it) => gid ? it.group === gid : it.id === id;
+    edit((p) => ({ ...p, groups: p.groups.filter((g) => !lostGroup(g)), items: p.items.filter((it) => !lostItem(it)) }));
+    offerUndo(name + " deleted", () => edit((p) => ({ ...p, groups: packingPutBack(p.groups, before.groups, lostGroup), items: packingPutBack(p.items, before.items, lostItem) })));
+  }
+  function add(groupId, text, only) {
+    const it = { id: uid(), group: groupId, text };
+    if (only) it.only = showId;
+    edit((p) => ({ ...p, items: [...p.items, it] }));
+  }
+  const moveTo = (id, groupId, after) => edit((p) => packingMoved(p, id, groupId, after));
+  function moveWithUndo(id, groupId, after) {
+    const t = thing(id);
+    const was = list.items.slice(0, list.items.indexOf(t)).reverse().find((x) => x.group === t.group);
+    moveTo(id, groupId, after);
+    if (groupId !== t.group) offerUndo(nameOf(id) + " moved to " + nameOf("g:" + groupId), () => moveTo(id, t.group, was ? was.id : null));
+  }
+  const patchItem = (id, fn) => edit((p) => ({ ...p, items: p.items.map((x) => x.id === id ? fn(x) : x) }));
+  const patchGroup = (id, patch) => edit((p) => ({ ...p, groups: p.groups.map((g) => g.id === id ? { ...g, ...patch } : g) }));
+  const stopTyping = (id) => typing.setEditingId((cur) => cur === id ? null : cur);
+  const hidden = groups.flatMap((g) => {
+    const all = mine.filter((it) => it.group === g.id);
+    const off = all.filter((it) => skip[it.id]);
+    if (off.length && off.length === all.length) return [{ id: g.id, group: true, name: g.name, sub: all.length + (all.length === 1 ? " item" : " items"), ids: all.map((it) => it.id) }, ...all.length > 1 ? all.map((it) => ({ id: it.id, name: it.text, sub: "", ids: [it.id], inside: true })) : []];
+    return off.map((it) => ({ id: it.id, name: it.text, sub: g.name, ids: [it.id] }));
+  });
+  function menuItems() {
+    const id = menu.id;
+    const t = thing(id);
+    const group = isGroup(id);
+    const go = (fn) => () => {
+      setMenu(null);
+      fn();
+    };
+    if (menu.off || menu.back) {
+      const ids = menu.off || menu.back, off = !!menu.off;
+      return [
+        { label: "Just this show", icon: "clock", onClick: go(() => off ? hideNow(id, ids) : setSkip(ids, false)) },
+        { label: "Every time at " + memory.venue, icon: "list", onClick: go(() => always(id, ids, off)) }
+      ];
+    }
+    const out = [];
+    if (menu.move) {
+      return groups.map((g) => ({ label: g.name, checked: g.id === t.group, onClick: go(() => {
+        if (g.id !== t.group) moveWithUndo(id, g.id);
+      }) }));
+    }
+    if (!loadOut) {
+      const ids = packIds(id);
+      if (ids.length) out.push({ label: allMarked(ids) ? "Not packed" : "Packed", icon: "check", onClick: go(() => flipPacked(id)) });
+      if (idsOf(id).length) out.push({ label: booking ? "Not needed this show" : "Not needed", icon: "minusCircle", onClick: go(() => hide(id)) });
+    }
+    if (booking && !group) {
+      const own = answers[id] && ["show", "check"].includes(answers[id].from);
+      const how = bookingKind(t);
+      out.push({ label: own ? "Edit answer" : "Type an answer", icon: "pencil", onClick: go(() => typing.edit("answer:" + id)) });
+      if (own) out.push({ label: "Clear answer", icon: "rotateCcw", onClick: go(() => {
+        answer({ [id]: "" });
+      }) });
+      out.push({ label: "Yes / No buttons", checked: how.yn, onClick: go(() => patchItem(id, (x) => ({ ...x, yn: !how.yn }))) });
+      out.push({ label: "Remember for the venue", checked: !how.fresh, onClick: go(() => patchItem(id, (x) => ({ ...x, fresh: !how.fresh }))) });
+    }
+    out.push({ label: "Rename", icon: "pencil", onClick: go(() => typing.edit(t.id)) });
+    if (!booking && !group && groups.length > 1) out.push({ label: "Move to section", icon: "chevronRight", onClick: () => setMenu({ id, move: true }) });
+    if (group) {
+      const whoName = t.who && views && views[t.who] ? views[t.who].name : "";
+      if (menu.who) {
+        return [["", "Everyone"], ...["view1", "view2", "view3", "view4"].filter((v) => views && views[v]).map((v) => [v, views[v].name])].map(([v, name]) => ({
+          label: name,
+          checked: (t.who || "") === v,
+          onClick: go(() => patchGroup(t.id, { who: v }))
+        }));
+      }
+      if (!booking) out.push({ label: "Who brings it", sub: whoName || "Everyone", icon: "chevronRight", onClick: () => setMenu({ id, who: true }) });
+      out.push({ label: t.note ? "Edit note" : "Add note", icon: "pencil", onClick: go(() => typing.edit("note:" + t.id)) });
+    } else if (show) {
+      out.push({
+        label: t.only ? booking ? "Ask for every show" : "Bring to every show" : "Only for this show",
+        icon: t.only ? "list" : "clock",
+        onClick: go(() => patchItem(id, (x) => {
+          const { only, ...rest } = x;
+          return only ? rest : { ...rest, only: showId };
+        }))
+      });
+    }
+    const n = group ? list.items.filter((it) => it.group === t.id).length : 0;
+    out.push({
+      label: menu.sure ? "Tap again to delete" : group ? "Delete group" : "Delete",
+      sub: menu.sure ? group && n ? "With all " + n + " items, for every show" : t.only ? null : "For every show" : null,
+      icon: "trash",
+      danger: true,
+      onClick: menu.sure ? go(() => remove(id)) : () => setMenu({ id, sure: true })
+    });
+    return out;
+  }
+  const backOf = (id) => scrollRef.current && [...scrollRef.current.querySelectorAll("[data-put-back]")].find((el) => el.dataset.putBack === id);
+  function anchorOf(id) {
+    const esc = window.CSS && CSS.escape ? CSS.escape(id) : id;
+    return scrollRef.current && scrollRef.current.querySelector('.sl-wrap[data-id="' + esc + '"] [data-row]');
+  }
+  function renderQuestion(it) {
+    const a = answers[it.id];
+    const last = !!a && a.from === "last";
+    const kind2 = bookingKind(it);
+    const said = answerParts(a ? a.text : "", kind2.picks);
+    const id = "answer:" + it.id;
+    const editing = typing.editingId === id;
+    const save = (pick, more) => answer({ [it.id]: pick && more.trim() ? pick + ", " + more : pick || more });
+    const pickOne = (v) => said.pick === v && !last ? answer({ [it.id]: "" }) : save(v, said.pick === v ? said.more : "");
+    const day = last ? showDateParts(a.date) : null;
+    return /* @__PURE__ */ h(PackSwipe, { key: it.id, id: it.id, onMenu: (x) => setMenu({ id: x }) }, /* @__PURE__ */ h("div", { style: styles.bookRow, "data-question": it.id, "data-state": a ? a.from : "none", onClick: () => {
+      if (!editing) typing.edit(id);
+    } }, typing.editingId === it.id ? /* @__PURE__ */ h(PackRename, { label: "Question", value: it.text, inputRef: typing.inputRef(it.id), onSave: (text) => patchItem(it.id, (x) => ({ ...x, text })), onDone: () => stopTyping(it.id) }) : /* @__PURE__ */ h("div", { style: styles.bookTop }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, it.text, it.only && /* @__PURE__ */ h("span", { style: { ...styles.packOnly, marginLeft: 8 } }, "This show")), kind2.picks.map((v) => /* @__PURE__ */ h(
+      "button",
+      {
+        key: v,
+        type: "button",
+        "aria-pressed": said.pick === v && !last,
+        "aria-label": v + ": " + it.text,
+        onClick: (e) => {
+          e.stopPropagation();
+          pickOne(v);
+        },
+        style: { ...styles.bookPick, ...said.pick === v ? last ? styles.bookPickLast : styles.bookPickOn : {} }
+      },
+      v
+    ))), editing ? /* @__PURE__ */ h(BookingInput, { label: said.pick ? "Details" : "Answer", value: said.more, inputRef: typing.inputRef(id), onSave: (t) => save(said.pick, t), onDone: () => stopTyping(id) }) : said.more ? /* @__PURE__ */ h("span", { style: { ...styles.bookAnswer, ...last ? { color: "var(--dim)" } : {} }, "data-answer": "" }, said.more) : a && a.from === "check" ? /* @__PURE__ */ h("span", { style: styles.bookAnswer }, "Checked off") : !a && !kind2.picks.length ? /* @__PURE__ */ h("span", { style: { ...styles.bookAnswer, color: "var(--dim)" } }, "Tap to answer") : null, last && !editing && /* @__PURE__ */ h("span", { style: styles.bookLast }, /* @__PURE__ */ h("span", { style: { flex: 1 } }, "Last time" + (day ? " \xB7 " + day.mo + "/" + day.d : "")), /* @__PURE__ */ h("button", { type: "button", onClick: (e) => {
+      e.stopPropagation();
+      answer({ [it.id]: a.text });
+    }, "aria-label": "Still right: " + it.text, style: styles.bookStill }, "Still right"))));
+  }
+  function howFar(items) {
+    const inCar = items.filter((it) => ticks[it.id]).length;
+    const ready2 = booking || loadOut ? inCar : items.filter((it) => ticks[it.id] || packed[it.id]).length;
+    const all = items.length;
+    const full = all > 0 && inCar === all;
+    const allPacked = all > 0 && !full && ready2 === all;
+    const count = !all || leftView || allPacked && !inCar ? "" : booking || !inCar && !ready2 ? inCar + "/" + all : loadOut ? full ? "Loaded" : inCar + "/" + all + " loaded" : full ? "In the car" : inCar ? inCar + "/" + all + " in the car" : ready2 + "/" + all + " packed";
+    return { inCar, full, allPacked, count };
+  }
+  function renderBlock(b) {
+    if (!b.person) return renderGroup(b.groups[0], b);
+    const items = needed.filter((it) => b.groups.some((g) => g.id === it.group));
+    if (loadOut && !items.length || leftView && !items.some(inLeftView)) return null;
+    const folded = !leftView && isFolded(b.who);
+    const { inCar, full, allPacked, count } = howFar(items);
+    return /* @__PURE__ */ h("div", { key: b.key, style: styles.packCard, "data-pack-person": b.who }, /* @__PURE__ */ h("div", { "data-dnd": "header", "data-top": "", "data-set": b.key, "data-id": b.key, style: { ...styles.packHead, ...styles.packPersonHead, ...folded ? { borderBottom: "1px solid transparent" } : {} } }, /* @__PURE__ */ h(PackCheck, { state: full ? "all" : inCar ? "some" : "none", label: "Everything of " + b.name, disabled: !items.length, onToggle: () => {
+      setClosed((c) => {
+        const next = { ...c };
+        b.groups.forEach((g) => {
+          delete next[g.id + ":" + mode];
+        });
+        return next;
+      });
+      const ids = items.filter(inLeftView).map((it) => it.id);
+      if (ids.length) tapCircle(b.key, ids, b.name + ": everything");
+    } }), /* @__PURE__ */ h("button", { type: "button", onClick: () => {
+      if (!leftView) setFolded(b.who, !folded);
+    }, "aria-expanded": !folded, "aria-label": b.name + (folded ? ", show sections" : ", hide sections"), style: styles.packHeadBtn }, /* @__PURE__ */ h("span", { style: { ...styles.packPersonName, ...full ? styles.remTextDone : {} } }, b.name, b.role && /* @__PURE__ */ h("span", { style: styles.packRole }, b.role)), allPacked && /* @__PURE__ */ h(PackedBadge, null), count && /* @__PURE__ */ h("span", { style: styles.packCount }, count), /* @__PURE__ */ h(Icon, { name: folded ? "chevronRight" : "chevronDown", size: 18, color: "var(--dim)" }))), !folded && b.groups.map((g) => renderGroup(g, b)));
+  }
+  function renderGroup(g, block) {
+    const said = block.person && [block.name, block.role].find((x) => x && g.name.indexOf(x + ": ") === 0);
+    const title = said ? g.name.slice(said.length + 2) : g.name;
+    const all = mine.filter((it) => it.group === g.id);
+    const items = all.filter((it) => !skip[it.id] && (!booking || !asking || kept.current.has(it.id)) && inLeftView(it));
+    if (leftView && !items.length) return null;
+    if (booking && asking && !items.length) return null;
+    if (all.length ? !items.length : loadOut) return null;
+    const closeKey = g.id + ":" + mode;
+    const { inCar, full, allPacked, count } = howFar(items);
+    const state = full ? "all" : inCar ? "some" : "none";
+    const isClosed = leftView ? false : closed[closeKey] !== void 0 ? closed[closeKey] : !booking && (full || allPacked || !block.person && isFolded(g.id));
+    const naming = typing.editingId === g.id, noting = typing.editingId === "note:" + g.id;
+    const adding = "add:" + g.id;
+    return /* @__PURE__ */ h("div", { key: g.id, style: block.person ? styles.packGroup : styles.packCard, "data-pack-group": g.id }, /* @__PURE__ */ h(PackSwipe, { id: "g:" + g.id, top: !block.person, packed: allPacked, onMenu: (id) => setMenu({ id }) }, /* @__PURE__ */ h("div", { style: styles.packHead }, !booking && /* @__PURE__ */ h(
+      PackCheck,
+      {
+        state,
+        label: "All of " + g.name,
+        disabled: !items.length,
+        onToggle: () => {
+          setClosed((c) => {
+            const { [closeKey]: _, ...rest } = c;
+            return rest;
+          });
+          tapCircle("g:" + g.id, items.map((it) => it.id));
+        }
+      }
+    ), naming || noting ? /* @__PURE__ */ h("div", { style: { ...styles.packHeadBtn, cursor: "default" } }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, naming ? /* @__PURE__ */ h(PackRename, { label: "Group name", value: g.name, inputRef: typing.inputRef(g.id), onSave: (name) => patchGroup(g.id, { name }), onDone: () => stopTyping(g.id), style: styles.packGroupName }) : /* @__PURE__ */ h("span", { style: { ...styles.packGroupName, display: "block" } }, title), noting ? /* @__PURE__ */ h(PackRename, { label: "Note", allowEmpty: true, value: g.note, inputRef: typing.inputRef("note:" + g.id), onSave: (note) => patchGroup(g.id, { note }), onDone: () => stopTyping("note:" + g.id), style: { fontSize: 16, color: "var(--dim)" } }) : g.note ? /* @__PURE__ */ h("span", { style: styles.packNote }, g.note) : null)) : /* @__PURE__ */ h("button", { type: "button", onClick: () => {
+      setClosed((c) => ({ ...c, [closeKey]: !isClosed }));
+      if (!booking && !block.person) setFolded(g.id, !isClosed);
+    }, "aria-expanded": !isClosed, "aria-label": g.name + (isClosed ? ", show items" : ", hide items"), style: styles.packHeadBtn }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, /* @__PURE__ */ h("span", { style: { ...styles.packGroupName, display: "block", ...block.person ? {} : styles.packTopName, ...state === "all" ? styles.remTextDone : {} } }, title, g.note && !loadOut ? /* @__PURE__ */ h("span", { style: styles.packRole }, g.note) : null)), allPacked && /* @__PURE__ */ h(PackedBadge, null), count && /* @__PURE__ */ h("span", { style: styles.packCount }, count), /* @__PURE__ */ h(Icon, { name: isClosed ? "chevronRight" : "chevronDown", size: 16, color: "var(--dim)" })))), !isClosed && items.map((it) => {
+      if (booking) return renderQuestion(it);
+      const on = !!ticks[it.id];
+      const flip = () => tapCircle(it.id, [it.id]);
+      return /* @__PURE__ */ h(PackSwipe, { key: it.id, id: it.id, packed: !!packed[it.id], onMenu: (id) => setMenu({ id }) }, /* @__PURE__ */ h("div", { style: { ...styles.packItem, ...styles.packItemIn }, "data-pack-item": it.id }, /* @__PURE__ */ h(PackCheck, { state: on ? "all" : "none", label: it.text, onToggle: flip }), typing.editingId === it.id ? /* @__PURE__ */ h("div", { style: { ...styles.packItemBody, ...styles.packItemText } }, /* @__PURE__ */ h(PackRename, { label: "Item name", value: it.text, inputRef: typing.inputRef(it.id), onSave: (text) => patchItem(it.id, (x) => ({ ...x, text })), onDone: () => stopTyping(it.id) })) : /* @__PURE__ */ h("div", { onClick: flip, style: { ...styles.packItemBody, ...styles.packItemText, ...on ? styles.remTextDone : {} } }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, it.text), it.only && /* @__PURE__ */ h("span", { style: styles.packOnly }, "This show"), !loadOut && on && !full && /* @__PURE__ */ h("span", { style: styles.packCount }, "In the car"), !on && !loadOut && packed[it.id] && /* @__PURE__ */ h(PackedBadge, null))));
+    }), !isClosed && !loadOut && !leftView && !(booking && asking) && (typing.editingId === adding ? /* @__PURE__ */ h(PackAddRow, { placeholder: booking ? "New question" : "New item", canOnly: !!show, inputRef: typing.inputRef(adding), onAdd: (text, only) => add(g.id, text, only), onDone: () => stopTyping(adding) }) : /* @__PURE__ */ h("button", { type: "button", "data-dnd": "other", onClick: () => typing.edit(adding), "aria-label": "Add item to " + g.name, style: { ...styles.packAddLine, ...booking ? { paddingLeft: 0 } : {} } }, /* @__PURE__ */ h("span", { style: styles.packAddIcon }, /* @__PURE__ */ h(Icon, { name: "plus", size: 16, color: "var(--dim)" })), /* @__PURE__ */ h("span", { style: { ...styles.packItemBody, color: "var(--dim)", fontSize: 16.5 } }, booking ? "Add question" : "Add item"))));
+  }
+  const tabs = [["pack", "Pack"], ["out", "Load out"]];
+  const venueNotes = loadOut || !Object.keys(byVenue).length ? [] : [["booking", "Provided, so left off: "], ["venue", "Never needed at " + memory.venue + ": "]].map(([why, text]) => {
+    const names = hidden.filter((x) => !x.inside && x.ids.every((id) => byVenue[id] === why)).map((x) => x.group && x.ids.length === 1 ? nameOf(x.ids[0]) : x.group ? x.name.replace(/: (.)/, (_, c) => " " + c.toLowerCase()) : x.name);
+    return names.length ? text + names.join(", ") : "";
+  }).filter(Boolean);
+  const hint = booking ? "Anyone can fill this in as they find out. Swipe left if a question doesn't apply." : loadOut ? "Everything you brought. Check it off as it goes back in the car." : "Check it off when it's in the car. Want to mark it packed first? Swipe right. Not needed? Swipe left.";
+  return /* @__PURE__ */ h(
+    "div",
+    {
+      style: {
+        ...styles.todoScreenOverlay,
+        transform: `translateX(${swipeX}px)`,
+        transition: swiping ? "none" : "transform 0.25s ease",
+        boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
+      },
+      onTouchStart: handleSwipeStart,
+      onPointerDown: handleSwipeStart,
+      "data-packing-screen": kind || ""
+    },
+    /* @__PURE__ */ h("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ h("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Close" }, /* @__PURE__ */ h(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ h("div", { style: styles.todoScreenTitle }, booking ? "Booking Checklist" : "Packing List")),
+    /* @__PURE__ */ h("div", { ref: scrollRef, style: styles.todoScreenBody }, !ready ? /* @__PURE__ */ h("div", { style: styles.todoScreenEmpty }, booking ? "The booking checklist" : "The packing list", " shows once the app has been online.") : /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: { paddingTop: 7, flexShrink: 0 }, "data-pack-show": "" }, /* @__PURE__ */ h(SetlistBar, { setlist: show, now: /* @__PURE__ */ new Date() })), !booking && /* @__PURE__ */ h("div", { style: { ...styles.utabs, margin: "6px 0 0" }, role: "tablist" }, tabs.map(([m, label]) => /* @__PURE__ */ h("button", { key: m, type: "button", role: "tab", "aria-selected": mode === m, onClick: () => {
+      setMode(m);
+      setOnlyLeft(null);
+    }, style: { ...styles.utab, ...mode === m ? styles.utabActive : {} } }, label))), /* @__PURE__ */ h("div", { style: styles.packShow }, booking ? /* @__PURE__ */ h("span", { style: styles.packCount, "data-pack-total": "" }, totals) : /* @__PURE__ */ h("span", { style: styles.packTotals, "data-pack-total": "" }, doneCount > 0 && !leftView && notIn.length > 0 ? /* @__PURE__ */ h("button", { type: "button", onClick: () => {
+      setOnlyLeft(new Set(notIn.map((it) => it.id)));
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }, "aria-label": notIn.length + " left, show only what's left", style: styles.packLeftBtn }, notIn.length + " left", " ", /* @__PURE__ */ h(Icon, { name: "chevronRight", size: 14, color: "var(--bg)" })) : /* @__PURE__ */ h("span", { style: { ...styles.packCount, color: "var(--text)" } }, notIn.length ? notIn.length + (doneCount ? " left" : loadOut ? " to load" : " to pack") : needed.length ? loadOut ? "Everything's loaded" : "Everything's in the car" : ""), /* @__PURE__ */ h("span", { style: styles.packCount }, totals)), leftView && /* @__PURE__ */ h("button", { type: "button", onClick: () => setOnlyLeft(null), style: { ...styles.packTextBtn, minHeight: 44 } }, /* @__PURE__ */ h(Icon, { name: "chevronLeft", size: 16, color: "var(--gold)" }), " Show the whole list"), !started && /* @__PURE__ */ h("span", { style: { ...styles.packNote, marginTop: 2 } }, hint), venueNotes.map((t) => /* @__PURE__ */ h("span", { key: t, style: { ...styles.packNote, marginTop: 2, color: "var(--text)" }, "data-venue-note": "" }, t))), booking && /* @__PURE__ */ h("div", { style: { ...styles.utabs, margin: "6px 0 0", flexShrink: 0 }, role: "tablist" }, [[true, "To ask" + (leftCount ? " (" + leftCount + ")" : "")], [false, "All"]].map(([v, label]) => /* @__PURE__ */ h("button", { key: label, type: "button", role: "tab", "aria-selected": asking === v, onClick: () => {
+      kept.current = /* @__PURE__ */ new Set();
+      setAsking(v);
+      setClosed({});
+    }, style: { ...styles.utab, ...asking === v ? styles.utabActive : {} } }, label))), booking && confirmIds.length > 1 && /* @__PURE__ */ h("button", { type: "button", "data-confirm-all": "", onClick: () => {
+      const ids = confirmIds;
+      answer(Object.fromEntries(ids.map((id) => [id, answers[id].text])));
+      offerUndo(ids.length + " confirmed", () => answer(Object.fromEntries(ids.map((id) => [id, ""]))));
+    }, style: { ...styles.packTextBtn, padding: "14px 2px 0" } }, /* @__PURE__ */ h(Icon, { name: "check", size: 16, color: "var(--gold)" }), " ", "All " + confirmIds.length + " from last time are still right"), booking && asking && !kept.current.size && /* @__PURE__ */ h("div", { style: styles.todoScreenEmpty }, "Nothing left to ask."), blocks.map(renderBlock), !loadOut && !leftView && !(booking && asking) && (typing.editingId === "addGroup" ? /* @__PURE__ */ h("div", { style: styles.packGroup }, /* @__PURE__ */ h(PackAddRow, { placeholder: "New group", inputRef: typing.inputRef("addGroup"), onAdd: (name) => {
+      const id = uid();
+      setFolded(id, false);
+      edit((p) => ({ ...p, groups: [...p.groups, { id, name, note: "" }] }));
+    }, onDone: () => stopTyping("addGroup") })) : /* @__PURE__ */ h("button", { type: "button", onClick: () => typing.edit("addGroup"), style: { ...styles.packTextBtn, padding: "18px 2px 0" } }, /* @__PURE__ */ h(Icon, { name: "plus", size: 16, color: "var(--gold)" }), " Add group")), !loadOut && !leftView && hidden.length > 0 && /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("button", { type: "button", onClick: () => setShowHidden((v) => !v), "aria-expanded": showHidden, style: { ...styles.packTextBtn, padding: "18px 2px 0", color: "var(--dim)" } }, /* @__PURE__ */ h(Icon, { name: showHidden ? "chevronDown" : "chevronRight", size: 14, color: "var(--dim)" }), " ", "Hidden for this show (" + (mine.length - needed.length) + ")"), showHidden && /* @__PURE__ */ h("div", { style: { ...styles.packGroup, marginTop: 4 }, "data-pack-hidden": "" }, hidden.map((x, i) => /* @__PURE__ */ h("div", { key: x.id, style: { ...styles.packHidden, ...i ? styles.settingsColorRowLine : {}, ...x.inside ? { paddingLeft: 20 } : {} } }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, /* @__PURE__ */ h("span", { style: { ...styles.packItemText, ...styles.remTextDone, display: "block", padding: 0 } }, x.name), x.sub && /* @__PURE__ */ h("span", { style: styles.packNote }, x.sub)), /* @__PURE__ */ h("button", { type: "button", "data-put-back": (x.group ? "g:" : "") + x.id, onClick: () => putBack(x), "aria-label": "Put back " + x.name, style: { ...styles.packTextBtn, minHeight: 44 } }, "Put back"))))), started && /* @__PURE__ */ h("button", { type: "button", onClick: reset, style: { ...styles.packTextBtn, padding: "18px 2px 0" } }, /* @__PURE__ */ h(Icon, { name: "rotateCcw", size: 16, color: "var(--gold)" }), " ", booking ? "Reset booking checklist" : loadOut ? "Reset load out" : "Reset packing list"))),
+    menu && thing(menu.id) && /* @__PURE__ */ h("div", { style: styles.songMenuLayer, "data-pack-menu": "" }, /* @__PURE__ */ h(FloatMenu, { key: menu.off || menu.back ? "venue" : "menu", anchor: menu.back ? backOf(menu.id) : anchorOf(menu.id), lift: !menu.back && !menu.off, header: menu.off ? "Leave off: " + nameOf(menu.id) : menu.back ? "Put back: " + nameOf(menu.id) : nameOf(menu.id), items: menuItems(), onClose: () => setMenu(null) })),
+    /* @__PURE__ */ h(UndoToast, { toast: undo && !menu && undo.toast, onUndo: () => {
+      const u = undo;
+      setUndo(null);
+      u.run();
+    }, onDone: () => setUndo(null) })
+  );
+}
+const STAGE_PLOT_FILE = "stagePlotFile:";
+const STAGE_PLOT_ON_PHONE = 4;
+const STAGE_PLOT_MAX_BYTES = 5 * 1024 * 1024;
+const STAGE_PLOT_MAX_PAGES = 8;
+const STAGE_PLOT_TIMEOUT_MS = 6e4;
+function stagePlotStore(mode, fn) {
+  return new Promise(function(resolve, reject) {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB unavailable"));
+      return;
+    }
+    const req = indexedDB.open("bandSetlist_stagePlot_" + storageChannel(), 1);
+    req.onupgradeneeded = function() {
+      req.result.createObjectStore("files", { keyPath: "id" });
+    };
+    req.onerror = function() {
+      reject(req.error);
+    };
+    req.onsuccess = function() {
+      const db = req.result;
+      const tx = db.transaction("files", mode);
+      const r = fn(tx.objectStore("files"));
+      tx.oncomplete = function() {
+        db.close();
+        resolve(r && r.result);
+      };
+      tx.onerror = tx.onabort = function() {
+        db.close();
+        reject(tx.error);
+      };
+    };
+  });
+}
+function stagePlotTimed(promise) {
+  let timer;
+  const late = new Promise(function(_, reject) {
+    timer = setTimeout(function() {
+      reject(new Error("stage plot timed out"));
+    }, STAGE_PLOT_TIMEOUT_MS);
+  });
+  return Promise.race([promise, late]).finally(function() {
+    clearTimeout(timer);
+  });
+}
+async function keepStagePlotOnPhone(file) {
+  try {
+    await stagePlotStore("readwrite", function(s) {
+      return s.put(file);
+    });
+    const ids = await stagePlotStore("readonly", function(s) {
+      return s.getAllKeys();
+    });
+    const old = stagePlotExtras(ids, file.id, STAGE_PLOT_ON_PHONE);
+    if (old.length) await stagePlotStore("readwrite", function(s) {
+      old.forEach(function(id) {
+        s.delete(id);
+      });
+    });
+  } catch (e) {
+    console.warn("stage plot not kept on this phone", e);
+  }
+}
+function stagePlotExtras(ids, current, keep) {
+  return ids.slice().sort().reverse().slice(keep).filter(function(id) {
+    return id !== current;
+  });
+}
+async function loadStagePlotFile(id) {
+  let file = null;
+  try {
+    file = await stagePlotStore("readonly", function(s) {
+      return s.get(id);
+    });
+  } catch (e) {
+  }
+  if (file) return file;
+  const res = await stagePlotTimed(getSupabaseClient().from("config").select("value").eq("key", STAGE_PLOT_FILE + id).maybeSingle());
+  if (res.error) throw new Error(res.error.message);
+  if (!res.data) return null;
+  file = { ...res.data.value, id };
+  await keepStagePlotOnPhone(file);
+  return file;
+}
+async function saveStagePlotFile(value) {
+  const id = Date.now().toString(36).padStart(9, "0") + "-" + Math.random().toString(36).slice(2, 8);
+  const res = await stagePlotTimed(getSupabaseClient().from("config").upsert({ key: STAGE_PLOT_FILE + id, value }, { onConflict: "key" }));
+  if (res.error) throw new Error(res.error.message);
+  await keepStagePlotOnPhone({ ...value, id });
+  return id;
+}
+function stagePlotWith(row, version) {
+  const files = row && Array.isArray(row.files) ? row.files : [];
+  return { ...row || {}, file: version.id, files: [...files.filter((f) => f.id !== version.id), version] };
+}
+function stagePlotVersionName(v) {
+  return String(v.name || "").replace(/\.pdf$/i, "").trim() || "Stage plot";
+}
+function stagePlotWhen(v, time) {
+  if (!v.at) return "";
+  const d = new Date(v.at);
+  const day = d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return day + (time ? ", " + d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "") + (v.by ? " by " + v.by : "");
+}
+function bytesToBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+  return btoa(s);
+}
+function base64ToBytes(b64) {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+let _pdfJs = null;
+function loadPdfJs() {
+  if (_pdfJs) return _pdfJs;
+  _pdfJs = new Promise(function(resolve, reject) {
+    const el = document.createElement("script");
+    el.src = "vendor/pdf.min.js";
+    el.onload = function() {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
+      resolve(window.pdfjsLib);
+    };
+    el.onerror = function() {
+      _pdfJs = null;
+      el.remove();
+      reject(new Error("pdf.js didn't load"));
+    };
+    document.head.appendChild(el);
+  });
+  return _pdfJs;
+}
+async function readStagePlotPdf(file) {
+  const say = (text) => Object.assign(new Error(text), { say: text });
+  if (file.size > STAGE_PLOT_MAX_BYTES) throw say("That PDF is over 5 MB. Try a smaller one.");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (String.fromCharCode.apply(null, bytes.subarray(0, 1024)).indexOf("%PDF") === -1) throw say("That's not a PDF. In Google Docs, send a copy as PDF.");
+  const lib = await loadPdfJs();
+  const doc = await lib.getDocument({ data: bytes.slice(), isEvalSupported: false }).promise.catch(() => {
+    throw say("Couldn't open that PDF.");
+  });
+  try {
+    if (doc.numPages > STAGE_PLOT_MAX_PAGES) throw say("That PDF has " + doc.numPages + " pages. The most is " + STAGE_PLOT_MAX_PAGES + ".");
+    const pages = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const one = page.getViewport({ scale: 1 });
+      const view = page.getViewport({ scale: 2e3 / Math.max(one.width, one.height) });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(view.width);
+      canvas.height = Math.round(view.height);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport: view, background: "#fff" }).promise;
+      pages.push({ w: canvas.width, h: canvas.height, jpg: canvas.toDataURL("image/jpeg", 0.85).split(",")[1] });
+      canvas.width = canvas.height = 0;
+    }
+    return { name: file.name || "", pdf: bytesToBase64(bytes), pages };
+  } finally {
+    doc.destroy();
+  }
+}
+function ZoomPages({ pages, start, onZoom }) {
+  const boxRef = useRef(null);
+  const innerRef = useRef(null);
+  const zoom = useRef(1);
+  function zoomTo(z, x, y) {
+    const box = boxRef.current;
+    const next = Math.min(5, Math.max(1, z));
+    const r = box.getBoundingClientRect();
+    const px = (x - r.left) * box.clientWidth / r.width, py = (y - r.top) * box.clientHeight / r.height;
+    const k = next / zoom.current;
+    const left = (box.scrollLeft + px) * k - px, top = (box.scrollTop + py) * k - py;
+    zoom.current = next;
+    innerRef.current.style.width = next * 100 + "%";
+    box.scrollLeft = left;
+    box.scrollTop = top;
+    onZoom(next > 1.02);
+  }
+  useEffect(() => {
+    const box = boxRef.current;
+    const first = innerRef.current.children[start || 0];
+    if (first) box.scrollTop += first.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    let pinch = null;
+    const mid = (t) => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
+    const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY) || 1;
+    const down = (e) => {
+      if (e.touches.length === 2) {
+        e.stopPropagation();
+        pinch = { d: dist(e.touches), z: zoom.current };
+      }
+    };
+    const move = (e) => {
+      if (!pinch || e.touches.length !== 2) return;
+      e.preventDefault();
+      zoomTo(pinch.z * dist(e.touches) / pinch.d, ...mid(e.touches));
+    };
+    const end = (e) => {
+      if (e.touches.length < 2) pinch = null;
+    };
+    box.addEventListener("touchstart", down, { passive: true });
+    box.addEventListener("touchmove", move, { passive: false });
+    box.addEventListener("touchend", end);
+    box.addEventListener("touchcancel", end);
+    return () => {
+      box.removeEventListener("touchstart", down);
+      box.removeEventListener("touchmove", move);
+      box.removeEventListener("touchend", end);
+      box.removeEventListener("touchcancel", end);
+    };
+  }, []);
+  return /* @__PURE__ */ h("div", { ref: boxRef, style: styles.plotBox, "data-plot-pages": "" }, /* @__PURE__ */ h("div", { ref: innerRef, style: { width: "100%" } }, pages.map((p, i) => /* @__PURE__ */ h(
+    "img",
+    {
+      key: i,
+      src: "data:image/jpeg;base64," + p.jpg,
+      alt: "Page " + (i + 1),
+      draggable: false,
+      onClick: (e) => zoomTo(zoom.current > 1.02 ? 1 : 2.5, e.clientX, e.clientY),
+      style: { ...styles.plotPage, aspectRatio: p.w + " / " + p.h, marginTop: i ? 8 : 0 }
+    }
+  ))));
+}
+function StagePlotVersions({ versions, currentId, shownId, onPick, onClose }) {
+  const sheet = useSheetDrag(onClose);
+  const swipe = useSwipeBackPopup(onClose);
+  return /* @__PURE__ */ h("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ h("div", { ...sheet.on, style: sheet.card({ ...styles.modalCard, ...swipe.card }), onClick: (e) => e.stopPropagation(), "data-plot-versions": "" }, /* @__PURE__ */ h("div", { style: { ...styles.modalTitle, marginBottom: 10 } }, "Past versions"), versions.map((v, i) => /* @__PURE__ */ h("button", { key: v.id, type: "button", onClick: () => onPick(v.id), "aria-current": v.id === shownId, style: { ...styles.settingsColorRow, padding: "8px 0", minHeight: 56, ...i ? styles.settingsColorRowLine : {} } }, /* @__PURE__ */ h("span", { style: { flex: 1, minWidth: 0 } }, /* @__PURE__ */ h("span", { style: { ...styles.packItemText, display: "block", padding: 0 } }, stagePlotVersionName(v)), /* @__PURE__ */ h("span", { style: styles.packNote }, stagePlotWhen(v, true))), v.id === currentId && /* @__PURE__ */ h("span", { style: { ...styles.packNote, color: "var(--gold)" } }, "Current"))), /* @__PURE__ */ h("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 14 }, onClick: onClose }, "Close")));
+}
+function StagePlotScreen({ plot, who, onChange, onNotice, onClose }) {
+  const currentId = plot && (plot.file || "");
+  const versions = (plot && plot.files || []).slice().sort((a, b) => a.id < b.id ? 1 : -1);
+  const [pastId, setPastId] = useState(null);
+  const [showPast, setShowPast] = useState(false);
+  const old = pastId && pastId !== currentId;
+  const fileId = old ? pastId : currentId;
+  const sheet = useSheetDrag(onClose);
+  const swipe = useSwipeBackPopup(onClose);
+  const [openPage, setOpenPage] = useState(null);
+  const [file, setFile] = useState(null);
+  const [failed, setFailed] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [undo, setUndo] = useState(null);
+  const [tries, setTries] = useState(0);
+  const pickRef = useRef(null);
+  const busyRef = useRef(false);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    const isBusy = () => busyRef.current;
+    _reloadBusyChecks.add(isBusy);
+    return () => {
+      aliveRef.current = false;
+      _reloadBusyChecks.delete(isBusy);
+    };
+  }, []);
+  useEffect(() => {
+    if (!fileId || file && file.id === fileId) return;
+    let live = true;
+    setFailed(null);
+    loadStagePlotFile(fileId).then(
+      (f) => {
+        if (live) {
+          if (f) setFile(f);
+          else setFailed("gone");
+        }
+      },
+      (e) => {
+        console.warn("stage plot didn't load", e);
+        if (live) setFailed("offline");
+      }
+    );
+    return () => {
+      live = false;
+    };
+  }, [fileId, tries]);
+  const shown = fileId && file && file.id === fileId ? file : null;
+  function offerUndo(id, msg, before) {
+    setUndo({ toast: { id: id + msg, msg }, run: () => {
+      setPastId(null);
+      onChange((row) => ({ ...row, file: before }));
+    } });
+  }
+  function makeCurrent() {
+    const before = currentId, id = fileId;
+    onChange((row) => ({ ...row, file: id }));
+    setPastId(null);
+    offerUndo(id, "This version is current", before);
+  }
+  async function pick(e) {
+    const picked = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!picked || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const read = await readStagePlotPdf(picked);
+      const info = { name: read.name, at: (/* @__PURE__ */ new Date()).toISOString(), by: who || "" };
+      const id = await saveStagePlotFile({ ...read, ...info });
+      onChange((row) => stagePlotWith(row, { id, ...info }));
+      if (aliveRef.current) {
+        setPastId(null);
+        if (currentId) offerUndo(id, "Stage plot replaced", currentId);
+      }
+    } catch (err) {
+      console.error("stage plot not saved", err);
+      onNotice(err && err.say ? err.say : "Couldn't save the PDF. Check your signal and try again.");
+    } finally {
+      busyRef.current = false;
+      if (aliveRef.current) setBusy(false);
+    }
+  }
+  function share() {
+    sharePdfFile(new Blob([base64ToBytes(shown.pdf)], { type: "application/pdf" }), "Bellafaire Brothers stage plot + input list.pdf", "Stage plot + input list", onNotice);
+  }
+  const pickPdf = () => pickRef.current.click();
+  return /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ h("div", { ...sheet.on, style: sheet.card({ ...styles.modalCard, ...swipe.card }), onClick: (e) => e.stopPropagation(), "data-stage-plot": "" }, /* @__PURE__ */ h("div", { style: styles.modalTitle }, "Stage plot"), /* @__PURE__ */ h("input", { ref: pickRef, type: "file", accept: "application/pdf,.pdf", onChange: pick, style: { display: "none" }, "aria-label": "Stage plot PDF" }), shown ? /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.printPreviewRow, "data-print-preview": "" }, shown.pages.map((p, i) => /* @__PURE__ */ h("img", { key: shown.id + i, src: "data:image/jpeg;base64," + p.jpg, alt: "Page " + (i + 1), draggable: false, role: "button", onClick: () => setOpenPage(i), style: { ...styles.printPreviewPage, ...shown.pages.length === 1 ? { width: "70%", margin: "0 auto" } : {}, aspectRatio: p.w + " / " + p.h, cursor: "pointer" } }))), /* @__PURE__ */ h("div", { style: styles.printPreviewNote }, (shown.pages.length === 1 ? "1 page" : shown.pages.length + " pages") + " \xB7 tap a page to open it"), /* @__PURE__ */ h("div", { style: { ...styles.packNote, marginTop: 8 }, "data-plot-info": "" }, (old ? "Past version: " : "") + stagePlotVersionName(shown) + " \xB7 " + stagePlotWhen(shown)), /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalConfirm, width: "100%", marginTop: 16 }, onClick: share, "data-share-plot": "" }, "Share / Print / Save PDF"), old ? /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, onClick: makeCurrent }, "Make this the current one") : /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, disabled: busy, onClick: pickPdf }, busy ? "Saving\u2026" : "Replace PDF")) : fileId === void 0 ? /* @__PURE__ */ h("div", { style: styles.todoScreenEmpty }, "The stage plot shows once the app has been online.") : fileId && !failed ? /* @__PURE__ */ h("div", { style: styles.todoScreenEmpty }, "Loading the stage plot\u2026") : fileId && failed === "offline" ? /* @__PURE__ */ h("div", { style: styles.todoScreenEmpty }, "Couldn't load the stage plot. Check your signal.", /* @__PURE__ */ h("button", { type: "button", style: { ...styles.packTextBtn, margin: "10px auto 0", minHeight: 44 }, onClick: () => setTries((n) => n + 1) }, "Try again"), old && /* @__PURE__ */ h("button", { type: "button", style: { ...styles.packTextBtn, margin: "4px auto 0", minHeight: 44 }, onClick: () => setPastId(null) }, "Back to the current one")) : /* @__PURE__ */ h("div", { style: { ...styles.todoScreenEmpty, lineHeight: 1.45, paddingBottom: 6 } }, "Add your stage plot and input list as one PDF. The whole band can then open, send or print it.", /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalConfirm, width: "100%", margin: "18px 0", opacity: busy ? 0.5 : 1 }, disabled: busy, onClick: pickPdf }, busy ? "Saving\u2026" : "Add PDF"), "From Google Docs on your phone: \u22EF, Share & export, Send a copy, PDF, then Save to Files."), versions.length > 1 && /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, onClick: () => setShowPast(true) }, "Past versions"), /* @__PURE__ */ h("button", { type: "button", style: { ...styles.modalCancel, width: "100%", marginTop: 8 }, onClick: onClose }, "Close"))), showPast && /* @__PURE__ */ h(StagePlotVersions, { versions, currentId, shownId: fileId, onPick: (id) => {
+    setPastId(id === currentId ? null : id);
+    setShowPast(false);
+  }, onClose: () => setShowPast(false) }), shown && openPage !== null && /* @__PURE__ */ h(StagePlotPages, { pages: shown.pages, start: openPage, onClose: () => setOpenPage(null) }), /* @__PURE__ */ h(UndoToast, { toast: undo && undo.toast, onUndo: () => {
+    const u = undo;
+    setUndo(null);
+    u.run();
+  }, onDone: () => setUndo(null) }));
+}
+function StagePlotPages({ pages, start, onClose }) {
+  const [zoomed, setZoomed] = useState(false);
+  const { swipeX, swiping, handleSwipeStart } = useSwipeToClose(onClose);
+  const swipeStart = (e) => {
+    if (!zoomed && !(e.touches && e.touches.length > 1)) handleSwipeStart(e);
+  };
+  return /* @__PURE__ */ h(
+    "div",
+    {
+      style: {
+        ...styles.todoScreenOverlay,
+        position: "fixed",
+        zIndex: 60,
+        // over the sheet it opened from
+        touchAction: "pan-x pan-y",
+        transform: `translateX(${swipeX}px)`,
+        transition: swiping ? "none" : "transform 0.25s ease",
+        boxShadow: swipeX > 0 ? "-8px 0 24px rgba(0,0,0,0.35)" : "none"
+      },
+      onTouchStart: swipeStart,
+      onPointerDown: swipeStart,
+      "data-plot-full": ""
+    },
+    /* @__PURE__ */ h("div", { style: styles.todoScreenHeader }, /* @__PURE__ */ h("button", { onClick: onClose, style: styles.todoScreenBack, "aria-label": "Back" }, /* @__PURE__ */ h(Icon, { name: "chevronLeft", size: 18, color: "var(--dim)" })), /* @__PURE__ */ h("div", { style: styles.todoScreenTitle }, "Stage Plot")),
+    /* @__PURE__ */ h(ZoomPages, { pages, start, onZoom: setZoomed })
+  );
 }
 function SettingsPage({ title, onBack, children, data }) {
   const { swipeX, swiping, handleSwipeStart } = useSwipeToClose(onBack);
@@ -5731,7 +7356,8 @@ function SetlistBar({ setlist, now, onSwitch, mode }) {
       el.style.fontSize = fs + "px";
     }
   });
-  return /* @__PURE__ */ h("div", { style: { ...styles.slBar, marginBottom: mode === "grid" ? 5 : 1 }, "data-dnd-skip": "" }, /* @__PURE__ */ h("div", { style: styles.slBarRow }, /* @__PURE__ */ h("button", { style: { ...styles.slBarNameBtn, paddingTop: 5.3, paddingBottom: 5.3 }, onClick: onSwitch, "aria-label": "Switch shows" }, /* @__PURE__ */ h("span", { style: styles.slBarCaretWrap }, /* @__PURE__ */ h(Icon, { name: "chevronDown", size: 15, color: "var(--gold)" })), /* @__PURE__ */ h("span", { ref: nameRef, style: { ...styles.slBarName, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", overflowWrap: "normal", lineHeight: "25.42px" } }, name), two ? /* @__PURE__ */ h("span", { style: { ...styles.slBarDate, lineHeight: 1, textAlign: "center" }, "data-show-date": "" }, /* @__PURE__ */ h("span", { style: { display: "block" } }, [p.mo + "/" + p.d, start].filter(Boolean).join(" \xB7 ")), /* @__PURE__ */ h("span", { style: { display: "block" } }, word)) : dateStr && /* @__PURE__ */ h("span", { style: { ...styles.slBarDate, ...past ? { color: "var(--dim)" } : null }, "data-show-date": "" }, [dateStr, start].filter(Boolean).join(" \xB7 ")))));
+  const Row = onSwitch ? "button" : "div";
+  return /* @__PURE__ */ h("div", { style: { ...styles.slBar, marginBottom: mode === "grid" ? 5 : 1 }, "data-dnd-skip": "" }, /* @__PURE__ */ h("div", { style: styles.slBarRow }, /* @__PURE__ */ h(Row, { style: { ...styles.slBarNameBtn, paddingTop: 5.3, paddingBottom: 5.3, ...onSwitch ? {} : { cursor: "default" } }, onClick: onSwitch, "aria-label": onSwitch ? "Switch shows" : void 0 }, onSwitch && /* @__PURE__ */ h("span", { style: styles.slBarCaretWrap }, /* @__PURE__ */ h(Icon, { name: "chevronDown", size: 15, color: "var(--gold)" })), /* @__PURE__ */ h("span", { ref: nameRef, style: { ...styles.slBarName, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", overflowWrap: "normal", lineHeight: "25.42px" } }, name), two ? /* @__PURE__ */ h("span", { style: { ...styles.slBarDate, lineHeight: 1, textAlign: "center" }, "data-show-date": "" }, /* @__PURE__ */ h("span", { style: { display: "block" } }, [p.mo + "/" + p.d, start].filter(Boolean).join(" \xB7 ")), /* @__PURE__ */ h("span", { style: { display: "block" } }, word)) : dateStr && /* @__PURE__ */ h("span", { style: { ...styles.slBarDate, ...past ? { color: "var(--dim)" } : null }, "data-show-date": "" }, [dateStr, start].filter(Boolean).join(" \xB7 ")))));
 }
 function WholeShowToggle({ mode, disabled, onToggle }) {
   return /* @__PURE__ */ h(
@@ -5962,6 +7588,23 @@ async function buildSetlistPdf(show, date, sets, perPage, numbers, margin) {
   }
   return { pdf: new Blob([pdfFromJpegs(images)], { type: "application/pdf" }), pages: images.map((im) => im.blob) };
 }
+function sharePdfFile(pdf, fileName, title, onNotice) {
+  const file = new File([pdf], fileName, { type: "application/pdf" });
+  if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+    navigator.share({ files: [file], title }).catch((e) => {
+      if (!e || e.name !== "AbortError") onNotice("Couldn't open sharing");
+    });
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1e4);
+}
 function ShareSetlistSheet({ show, dateIso, sets, onCopy, onNotice, onClose }) {
   const sheet = useSheetDrag(onClose);
   const swipe = useSwipeBackPopup(onClose);
@@ -6011,21 +7654,7 @@ function ShareSetlistSheet({ show, dateIso, sets, onCopy, onNotice, onClose }) {
   }
   function sharePdf() {
     if (!pdf || pdf === "error") return;
-    const file = new File([pdf], fileName, { type: "application/pdf" });
-    if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
-      navigator.share({ files: [file], title: show }).catch((e) => {
-        if (!e || e.name !== "AbortError") onNotice("Couldn't open sharing");
-      });
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1e4);
+    sharePdfFile(pdf, fileName, show, onNotice);
   }
   return /* @__PURE__ */ h("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ h("div", { ...sheet.on, style: sheet.card({ ...styles.modalCard, maxHeight: "100%", overflowY: "auto", ...swipe.card }), onClick: (e) => e.stopPropagation(), "data-share-setlist": "" }, /* @__PURE__ */ h("div", { style: styles.modalTitle }, "Share setlist"), /* @__PURE__ */ h("div", { style: styles.printPreviewRow, "data-print-preview": "" }, previews.length ? previews.map((u, i) => /* @__PURE__ */ h("img", { key: u, src: u, alt: "Page " + (i + 1), style: { ...styles.printPreviewPage, opacity: pdf ? 1 : 0.4 } })) : /* @__PURE__ */ h("div", { style: { ...styles.printPreviewPage, background: "var(--surface-raised)" } })), /* @__PURE__ */ h("div", { style: styles.printPreviewNote }, previews.length === 1 ? "1 page" : previews.length + " pages"), /* @__PURE__ */ h("div", { style: { ...styles.slFieldLabel, marginTop: 10 } }, "Include"), /* @__PURE__ */ h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } }, COPY_FORMATS.map((f) => /* @__PURE__ */ h("button", { key: f.id, onClick: () => setFmtId(f.id), style: { ...styles.copyFormatBtn, padding: "10px 10px", ...f.id === fmtId ? styles.copyFormatOn : null }, "aria-pressed": f.id === fmtId }, f.label))), /* @__PURE__ */ h("button", { role: "switch", "aria-checked": numbers, onClick: () => setNumbers(!numbers), style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, "data-song-numbers": "" }, /* @__PURE__ */ h("span", null, "Song numbers"), /* @__PURE__ */ h("span", { style: { ...styles.printSwitch, background: numbers ? "var(--gold)" : "var(--line)" } }, /* @__PURE__ */ h("span", { style: { ...styles.printSwitchKnob, transform: numbers ? "translateX(18px)" : "none" } }))), filled.length > 1 && /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: { ...styles.slFieldLabel, marginTop: 14 } }, "Pages"), /* @__PURE__ */ h("div", { style: { display: "flex", gap: 6 } }, [[1, "One set per page"], [2, "2 sets per page"]].map(([n, label]) => /* @__PURE__ */ h("button", { key: n, onClick: () => setPerPage(n), style: { ...styles.copyFormatBtn, textAlign: "center", padding: "12px 6px", ...n === perPage ? styles.copyFormatOn : null }, "aria-pressed": n === perPage }, label)))), /* @__PURE__ */ h("button", { style: { ...styles.copyFormatBtn, ...styles.printSwitchRow }, onClick: () => setMarginsOpen(!marginsOpen), "aria-expanded": marginsOpen, "data-margins": "" }, /* @__PURE__ */ h("span", null, "Margins"), /* @__PURE__ */ h(Icon, { name: marginsOpen ? "chevronDown" : "chevronRight", size: 18 })), marginsOpen && /* @__PURE__ */ h("div", { style: styles.printMargins }, [["y", "Top & bottom", 4 * 24], ["x", "Sides", 8 * 24]].map(([k, label, max]) => /* @__PURE__ */ h("div", { key: k, style: styles.printMarginRow }, /* @__PURE__ */ h("span", null, label), /* @__PURE__ */ h("span", { style: styles.wsCount }, /* @__PURE__ */ h("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] <= 24, onClick: () => setMargin({ ...margin, [k]: Math.max(24, margin[k] - 24) }), "aria-label": "Smaller " + label.toLowerCase() + " margin" }, "\u2212"), /* @__PURE__ */ h("span", { style: styles.printMarginValue, "data-margin": k }, margin[k] / 96, " in"), /* @__PURE__ */ h("button", { style: { ...styles.wsStep, ...styles.wsStepBig }, disabled: margin[k] >= max, onClick: () => setMargin({ ...margin, [k]: Math.min(max, margin[k] + 24) }), "aria-label": "Bigger " + label.toLowerCase() + " margin" }, "+"))))), /* @__PURE__ */ h("button", { style: { ...styles.modalConfirm, width: "100%", marginTop: 16, opacity: pdf && pdf !== "error" ? 1 : 0.5 }, disabled: !pdf || pdf === "error", onClick: sharePdf, "data-share-pdf": "" }, pdf === "error" ? "Couldn't make the PDF" : pdf ? "Share / Print PDF" : "Making the PDF\u2026"), /* @__PURE__ */ h("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8, color: "var(--text)" }, onClick: () => onCopy(text()) }, "Copy as text"), /* @__PURE__ */ h("button", { style: { ...styles.modalCancel, width: "100%", marginTop: 8 }, onClick: onClose }, "Close")));
 }
@@ -6461,7 +8090,7 @@ function PickPanel({ anchor, onClose, onBlank, children }) {
   });
   return /* @__PURE__ */ h("div", { ref: wrap, onClick: (e) => e.stopPropagation(), onPointerDown: (e) => e.stopPropagation(), onTouchStart: (e) => e.stopPropagation(), style: { position: "fixed", inset: 0, zIndex: 70 } }, /* @__PURE__ */ h("div", { style: styles.floatShade, onClick: onClose, "data-swipe-ignore": "", "data-float-shade": "" }), /* @__PURE__ */ h("div", { ref: panel, "data-float-menu": "", "data-pick-panel": "", "data-swipe-ignore": "", onClick: onBlank, style: { ...styles.floatMenu, width: "min(370px, calc(100% - 20px))", left: "50%", transform: "translateX(-50%)", top: 0, visibility: "hidden", maxHeight: "calc(100% - 20px)", overflowY: "auto" } }, children));
 }
-function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelete, onRename, onNotes, onDate, onTimes, onSets, lengthOf, onNoLength }) {
+function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelete, shows, venues, onRename, onNotes, onDate, onTimes, onSets, lengthOf, onNoLength }) {
   const notesDraft = useRef(null);
   const notesSaved = useRef(show.notes || "");
   const saveNotes = () => {
@@ -6741,18 +8370,18 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
   };
   const shownName = show.venue || show.name || "Untitled";
   const [editName, setEditName] = useState(null);
-  const nameInput = useRef(null);
-  useLayoutEffect(() => {
-    if (editName !== null && nameInput.current && document.activeElement !== nameInput.current) {
-      nameInput.current.focus();
-      nameInput.current.select();
-    }
-  }, [editName !== null]);
-  const commitName = () => {
-    if (editName === null) return;
-    const v = editName.trim();
-    setEditName(null);
-    if (v && v !== shownName && onRename) onRename(v);
+  const places = editName !== null ? venueList(shows || [], venues, show.id) : [];
+  const showWas = useRef("");
+  const openName = () => {
+    const v = showVenue(show, venues);
+    showWas.current = v.place;
+    setEditName({ venue: v.venue, with: v.with, place: v.place === venueKey(v.venue) ? "" : v.place });
+  };
+  const commitName = (v) => {
+    if (!v) return;
+    if (v.venue.trim() && onRename) onRename(v);
+    const asked = v.venue.trim() && venueQuestion(v, places, showWas.current) && !v.place;
+    setEditName(asked ? v : null);
   };
   const holdOff = () => clearTimeout(holdT.current);
   const stepBtn = { ...styles.wsStep, width: 30, height: 30, display: "flex", alignItems: "center", justifyContent: "center" };
@@ -6904,7 +8533,7 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
           held.current = false;
           return;
         }
-        setEditName(shownName);
+        openName();
       },
       onContextMenu: (e) => {
         e.preventDefault();
@@ -6917,32 +8546,39 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
     },
     shownName
   );
-  const nameField = (big) => /* @__PURE__ */ h(
-    "input",
+  const nameField = () => /* @__PURE__ */ h(
+    "div",
     {
-      ref: nameInput,
-      value: editName,
-      "aria-label": "Show name",
       "data-name-edit": "",
-      onChange: (e) => setEditName(e.target.value),
-      onBlur: commitName,
+      style: { ...CARD, textAlign: "left", margin: gaMode === "e" ? "0 -32px 8px" : "0 0 8px" },
+      onBlur: (e) => {
+        const box = e.currentTarget;
+        const to = e.relatedTarget;
+        if (!to || !box.contains(to)) commitName(editName);
+      },
       onKeyDown: (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          e.currentTarget.blur();
-        } else if (e.key === "Escape") {
+        if (e.key === "Escape") {
           e.preventDefault();
           setEditName(null);
         }
-      },
-      enterKeyHint: "done",
-      autoCapitalize: "words",
-      autoCorrect: "off",
-      spellCheck: false,
-      style: { display: "block", width: "100%", boxSizing: "border-box", fontFamily: "var(--display)", fontWeight: 700, fontSize: big ? 24 : 20.5, textAlign: big && centred ? "center" : "left", color: "var(--text)", lineHeight: 1.24, paddingTop: 2, background: "none", border: "none", outline: "none", margin: 0, padding: "2px 0 0", caretColor: "var(--gold)" }
-    }
+      }
+    },
+    /* @__PURE__ */ h(
+      VenueFields,
+      {
+        value: editName,
+        list: places,
+        was: showWas.current,
+        autoFocus: true,
+        onEnter: () => commitName(editName),
+        onChange: (v) => {
+          setEditName(v);
+          if (v.place && v.place !== editName.place && document.activeElement && document.activeElement.tagName !== "INPUT") commitName(v);
+        }
+      }
+    )
   );
-  return /* @__PURE__ */ h("div", { "data-show-info": "", style: gaMode === "e" ? { position: "relative" } : void 0 }, barHead && gaMode === "e" && // C59 (Alex, 2026-12-19, firm): a ⋯ at the sheet's top right opens Duplicate Show / Delete Show
+  return /* @__PURE__ */ h("div", { "data-show-info": "", style: gaMode === "e" ? { position: "relative" } : void 0 }, barHead && gaMode === "e" && editName === null && // C59 (Alex, 2026-12-19, firm): a ⋯ at the sheet's top right opens Duplicate Show / Delete Show
   // (the one place a ⋯ is used; holding the name still works)
   /* @__PURE__ */ h(
     "button",
@@ -6958,7 +8594,7 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
     // C31 (Alex: "whatever you think would make this feel more Apple"): like Calendar's event view,
     // the name as the title (24, under the 28 that turns Oswald), then the date and time in plain grey
     // under it, and "in N days" on its own line. Tapping the grey lines edits Date and Start time.
-    /* @__PURE__ */ h("div", { "data-sheet-head": "", style: gaMode === "e" ? { padding: "0 32px" } : void 0 }, editName !== null ? nameField(true) : nameEl(true), /* @__PURE__ */ h(
+    /* @__PURE__ */ h("div", { "data-sheet-head": "", style: gaMode === "e" ? { padding: "0 32px" } : void 0 }, editName !== null ? nameField() : nameEl(true), /* @__PURE__ */ h(
       "button",
       {
         ref: refs.when,
@@ -6987,7 +8623,7 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
       // 2+ breaks: "2 × 15 min breaks" when they're the same, else "breaks 15 + 20 min".
       /* @__PURE__ */ h("span", { "data-slot-line": "", style: { display: "block", fontSize: 13, lineHeight: 1.35, paddingTop: 1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, [len != null ? dur(len) : "", !brks.length ? "" : brks.length === 1 ? brks[0] + " min break" : brks.every((b) => b === brks[0]) ? brks.length + " \xD7 " + brks[0] + " min breaks" : "breaks " + brks.join(" + ") + " min"].filter(Boolean).join(" \xB7 "))
     ))
-  ) : editName !== null ? nameField(false) : nameEl(), barHead && gaMode !== "e" && /* @__PURE__ */ h("div", { style: { ...CARD, marginTop: 10 } }, React.cloneElement(defL, { style: { ...CR } })), comb && gaMode === "e" ? (() => {
+  ) : editName !== null ? nameField() : nameEl(), barHead && gaMode !== "e" && /* @__PURE__ */ h("div", { style: { ...CARD, marginTop: 10 } }, React.cloneElement(defL, { style: { ...CR } })), comb && gaMode === "e" ? (() => {
     const nl = noLen.reduce((a, b) => a + b, 0);
     const goal = len != null ? avail : null;
     const over = goal != null && music > goal;
@@ -7082,7 +8718,7 @@ function ShowInfoDemo({ show, now, isDefault, onSetDefault, onDuplicate, onDelet
     }
   )), menuItems && /* @__PURE__ */ h("div", { onClick: (e) => e.stopPropagation(), onPointerDown: (e) => e.stopPropagation(), onTouchStart: (e) => e.stopPropagation(), style: { position: "fixed", inset: 0, zIndex: 70 } }, /* @__PURE__ */ h(FloatMenu, { anchor: (refs[menu] || {}).current || listRefs.current[String(menu).replace(/^hold(?=set)/, "")], items: menuItems, lift: true, onClose: () => setMenu(null) })));
 }
-function SetlistSwitchSheet({ setlists, activeId, defaultId, now, canDelete, onPick, onSetDefault, onRename, onNotes, onDate, onTimes, onSets, showTimes, lengthOf, onNoLength, onEditCurrent, onNew, onDuplicate, onDelete, onClose }) {
+function SetlistSwitchSheet({ setlists, activeId, defaultId, now, canDelete, onPick, onSetDefault, onRename, onNotes, onDate, onTimes, onSets, showTimes, venues, lengthOf, onNoLength, onEditCurrent, onNew, onDuplicate, onDelete, onClose }) {
   const sheet = useSheetDrag(onClose);
   const swipe = useSwipeBackPopup(onClose);
   const { upcoming, past } = splitShows(setlists, now);
@@ -7133,7 +8769,7 @@ function SetlistSwitchSheet({ setlists, activeId, defaultId, now, canDelete, onP
     );
   };
   const active = setlists.find((x) => x.id === activeId) || null;
-  return /* @__PURE__ */ h("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ h("div", { ...sheet.on, style: sheet.card({ ...styles.modalCard, ...swipe.card }), onClick: (e) => e.stopPropagation(), onClickCapture: closeTap, "data-show-switch": "" }, active && /* @__PURE__ */ h(ShowInfoDemo, { key: active.id, show: { ...active, ...(showTimes || {})[active.id] || {} }, lengthOf, onNoLength: onNoLength ? () => onNoLength(active.id) : null, onDate: (d) => onDate && onDate(active.id, d), onTimes: (t) => onTimes && onTimes(active.id, t), onSets: (x) => onSets && onSets(active.id, x), now, isDefault: active.id === defaultId, onSetDefault: () => onSetDefault(active.id), onDuplicate: () => onDuplicate(active.id), onDelete: () => onDelete(active.id), onRename: (nm) => onRename && onRename(active.id, nm), onNotes: (t) => onNotes && onNotes(active.id, t) }), /* @__PURE__ */ h("div", { style: { ...styles.slSheetHead, ...active ? { marginTop: 12 } : null } }, /* @__PURE__ */ h("span", { style: styles.modalTitle }, "Upcoming Shows"), /* @__PURE__ */ h("button", { style: styles.slSheetNew, onClick: onNew }, "+ New Show")), /* @__PURE__ */ h("div", { style: { maxHeight: "60vh", overflowY: "auto" } }, upcoming.length === 0 && /* @__PURE__ */ h("div", { style: styles.slSwitchEmpty }, "No upcoming shows"), upcoming.map((s) => row(s, false)), past.length > 0 && /* @__PURE__ */ h("button", { style: styles.slPastHead, onClick: () => setPastOpen((v) => !v), "aria-expanded": pastOpen, "data-past-shows": "" }, /* @__PURE__ */ h(Icon, { name: pastOpen ? "chevronDown" : "chevronRight", size: 15, color: "var(--dim)" }), "Past Shows"), pastOpen && past.map((s) => row(s, true))), /* @__PURE__ */ h("button", { style: { ...styles.modalCancel, marginTop: 12, width: "100%" }, onClick: onClose }, "Close")));
+  return /* @__PURE__ */ h("div", { style: styles.modalBackdrop, onClick: onClose, onTouchStart: swipe.onTouchStart, onPointerDown: swipe.onPointerDown }, /* @__PURE__ */ h("div", { ...sheet.on, style: sheet.card({ ...styles.modalCard, ...swipe.card }), onClick: (e) => e.stopPropagation(), onClickCapture: closeTap, "data-show-switch": "" }, active && /* @__PURE__ */ h(ShowInfoDemo, { key: active.id, shows: setlists, venues, show: { ...active, ...(showTimes || {})[active.id] || {} }, lengthOf, onNoLength: onNoLength ? () => onNoLength(active.id) : null, onDate: (d) => onDate && onDate(active.id, d), onTimes: (t) => onTimes && onTimes(active.id, t), onSets: (x) => onSets && onSets(active.id, x), now, isDefault: active.id === defaultId, onSetDefault: () => onSetDefault(active.id), onDuplicate: () => onDuplicate(active.id), onDelete: () => onDelete(active.id), onRename: (nm) => onRename && onRename(active.id, nm), onNotes: (t) => onNotes && onNotes(active.id, t) }), /* @__PURE__ */ h("div", { style: { ...styles.slSheetHead, ...active ? { marginTop: 12 } : null } }, /* @__PURE__ */ h("span", { style: styles.modalTitle }, "Upcoming Shows"), /* @__PURE__ */ h("button", { style: styles.slSheetNew, onClick: onNew }, "+ New Show")), /* @__PURE__ */ h("div", { style: { maxHeight: "60vh", overflowY: "auto" } }, upcoming.length === 0 && /* @__PURE__ */ h("div", { style: styles.slSwitchEmpty }, "No upcoming shows"), upcoming.map((s) => row(s, false)), past.length > 0 && /* @__PURE__ */ h("button", { style: styles.slPastHead, onClick: () => setPastOpen((v) => !v), "aria-expanded": pastOpen, "data-past-shows": "" }, /* @__PURE__ */ h(Icon, { name: pastOpen ? "chevronDown" : "chevronRight", size: 15, color: "var(--dim)" }), "Past Shows"), pastOpen && past.map((s) => row(s, true))), /* @__PURE__ */ h("button", { style: { ...styles.modalCancel, marginTop: 12, width: "100%" }, onClick: onClose }, "Close")));
 }
 function ShowSwipeRow({ id, open, canDelete, onOpen, onDuplicate, onDelete, rowStyle, children }) {
   const wrapRef = useRef(null);
@@ -7252,10 +8888,12 @@ function ShowSwipeRow({ id, open, canDelete, onOpen, onDuplicate, onDelete, rowS
     children
   ));
 }
-function SetlistEditForm({ mode, setlist, copySource, canDelete, hasCurrent, defaultSetlistId, onSave, onDelete, onDuplicate, onClose, stats }) {
+function SetlistEditForm({ mode, shows, venues, setlist, copySource, canDelete, hasCurrent, defaultSetlistId, onSave, onDelete, onDuplicate, onClose, stats }) {
   const sheet = useSheetDrag(onClose);
   const shape = setlist || copySource;
   const [venue, setVenue] = useState(setlist ? setlist.venue || setlist.name || "" : "");
+  const [parts, setParts] = useState({ venue: "", with: "", place: "" });
+  const newName = showNameFrom(parts.venue, parts.with);
   const [date, setDate] = useState(setlist ? setlist.date || "" : "");
   const [notes, setNotes] = useState(setlist ? setlist.notes || "" : "");
   const [copyFrom, setCopyFrom] = useState(!!copySource);
@@ -7302,12 +8940,12 @@ function SetlistEditForm({ mode, setlist, copySource, canDelete, hasCurrent, def
       "button",
       {
         "data-new-show-create": "",
-        disabled: !venue.trim(),
-        onClick: () => venue.trim() && onSave({ venue: venue.trim(), date, notes, copyFrom, copyFromId: copySource ? copySource.id : null, setCount, breakMin: setCount > 1 ? brk8 : 0, startMin, lengthMin, isDefault }),
-        style: { justifySelf: "end", background: "none", border: "none", padding: "6px 0", color: venue.trim() ? "var(--gold)" : "var(--dim)", opacity: venue.trim() ? 1 : 0.6, fontFamily: "var(--body)", fontSize: 17, fontWeight: 600, cursor: venue.trim() ? "pointer" : "default" }
+        disabled: !newName,
+        onClick: () => newName && onSave({ venue: newName, venueParts: parts, date, notes, copyFrom, copyFromId: copySource ? copySource.id : null, setCount, breakMin: setCount > 1 ? brk8 : 0, startMin, lengthMin, isDefault }),
+        style: { justifySelf: "end", background: "none", border: "none", padding: "6px 0", color: newName ? "var(--gold)" : "var(--dim)", opacity: newName ? 1 : 0.6, fontFamily: "var(--body)", fontSize: 17, fontWeight: 600, cursor: newName ? "pointer" : "default" }
       },
       "Add"
-    )), /* @__PURE__ */ h("div", { style: CARD }, /* @__PURE__ */ h("label", { style: ROW }, /* @__PURE__ */ h("span", { style: LBL }, "Name"), /* @__PURE__ */ h("input", { autoFocus: !!copySource, value: venue, onChange: (e) => setVenue(e.target.value), "aria-label": "Name", style: field }))), /* @__PURE__ */ h("div", { style: CARD }, /* @__PURE__ */ h(
+    )), /* @__PURE__ */ h("div", { style: CARD }, /* @__PURE__ */ h(VenueFields, { value: parts, list: venueList(shows || [], venues), autoFocus: !!copySource, onChange: setParts })), /* @__PURE__ */ h("div", { style: CARD }, /* @__PURE__ */ h(
       PickRows,
       {
         v: { date, start: startMin, len: lengthMin, brks: [] },
@@ -7402,7 +9040,7 @@ function useListGestures(scrollRef, cfgIn) {
       el.querySelectorAll("[data-dnd]").forEach((n) => {
         n.style.transform = "";
         n.classList.remove("sl-shift", "sl-lifted", "sl-picked");
-        if (n.getAttribute("data-dnd") === "song") resetWrap(n);
+        if (rowOf(n)) resetWrap(n);
       });
       removeBadge();
       if (g && g.pull) setPull(0);
@@ -7466,7 +9104,7 @@ function useListGestures(scrollRef, cfgIn) {
           if (g && g.mode === "pending") {
             g.mode = "held";
             node.classList.add("sl-lifted");
-            if (g.kind === "song" && c.onHold) {
+            if ((g.kind === "song" || c.headerActs) && c.onHold) {
               g.menu = true;
               c.onHold(g.id);
             }
@@ -7489,7 +9127,7 @@ function useListGestures(scrollRef, cfgIn) {
         clearTimeout(g.timer);
         const horiz = Math.abs(dx) > Math.abs(dy) * 1.2;
         const allowed = dx > 0 ? c.canSwipeRight && c.canSwipeRight(g.id) : c.canSwipeLeft && c.canSwipeLeft(g.id);
-        g.mode = g.kind === "song" && horiz && allowed ? "swipe" : "scroll";
+        g.mode = (g.kind === "song" || g.kind === "header" && c.headerActs) && horiz && allowed ? "swipe" : "scroll";
       }
       if (g.mode === "held" && (Math.abs(dx) > TOUCH_SLOP || Math.abs(dy) > TOUCH_SLOP)) {
         if (g.menu) {
@@ -7554,8 +9192,9 @@ function useListGestures(scrollRef, cfgIn) {
       if (g.kind === "header") {
         units = [];
         let cur = null;
+        const top = g.w.hasAttribute("data-top");
         items.forEach((n) => {
-          if (n.getAttribute("data-dnd") === "header") {
+          if (n.getAttribute("data-dnd") === "header" && (!top || n.hasAttribute("data-top"))) {
             cur = { els: [n] };
             units.push(cur);
           } else if (cur) cur.els.push(n);
@@ -7573,7 +9212,7 @@ function useListGestures(scrollRef, cfgIn) {
       g.unit = units.find((u) => u.els[0] === g.w);
       g.from = units.indexOf(g.unit);
       g.to = g.from;
-      const gap = parseFloat(getComputedStyle(el).rowGap) || 4;
+      const gap = cfg().gap || parseFloat(getComputedStyle(el).rowGap) || 4;
       g.shift = g.unit.h + gap;
     }
     function startDrag() {
@@ -11334,7 +12973,7 @@ function FloatMenu({ anchor, header, items, onClose, lift }) {
     const left = Math.max(10, Math.min(a.left - box.left + 4, box.width - w - 10));
     setPos({ top, left });
   }, [anchor, items.length, header]);
-  return /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.floatShade, onClick: onClose, "data-swipe-ignore": "", "data-float-shade": "" }), lift && /* @__PURE__ */ h("div", { ref: liftRef, style: styles.floatLift, "aria-hidden": "true" }), /* @__PURE__ */ h("div", { ref, style: { ...styles.floatMenu, top: pos ? pos.top : 0, left: pos ? pos.left : 0, visibility: pos ? "visible" : "hidden" }, "data-swipe-ignore": "", "data-float-menu": "", role: "menu" }, header && /* @__PURE__ */ h("div", { style: styles.floatMenuHeader }, header), items.map(
+  return /* @__PURE__ */ h(React.Fragment, null, /* @__PURE__ */ h("div", { style: styles.floatShade, onClick: onClose, "data-swipe-ignore": "", "data-float-shade": "" }), lift && /* @__PURE__ */ h("div", { ref: liftRef, style: styles.floatLift, "aria-hidden": "true" }), /* @__PURE__ */ h("div", { ref, style: { ...styles.floatMenu, top: pos ? pos.top : 0, left: pos ? pos.left : 0, visibility: pos ? "visible" : "hidden", maxHeight: "calc(100% - 20px)", overflowY: "auto" }, "data-swipe-ignore": "", "data-float-menu": "", role: "menu" }, header && /* @__PURE__ */ h("div", { style: styles.floatMenuHeader }, header), items.map(
     (it, i) => it.node ? /* @__PURE__ */ h("div", { key: i, style: i || header ? styles.floatMenuLine : null }, it.node) : it.note ? /* @__PURE__ */ h("div", { key: i, style: { ...styles.floatMenuNote, ...i || header ? styles.floatMenuLine : {} } }, it.note) : /* @__PURE__ */ h(
       "button",
       {
@@ -12440,6 +14079,47 @@ const rawStyles = {
   groupFooter: { padding: "8px 14px 0", fontFamily: "var(--body)", fontSize: 13.5, lineHeight: 1.35, color: "var(--dim)" },
   todoScreenSongLabel: { fontSize: 11.5, color: "var(--gold)", marginTop: 1, background: "none", border: "none", padding: 0, textAlign: "left", cursor: "pointer" },
   // 2.2.0 to-dos, iOS Reminders style (TodoRow, TodoSongPicker, TodoDetailsSheet)
+  packShow: { display: "flex", flexDirection: "column", gap: 2, padding: "6px 2px 2px" },
+  packSwipe: { position: "relative", overflow: "hidden", flexShrink: 0 },
+  packSwipeRow: { position: "relative", background: "var(--surface)" },
+  packBadge: { display: "inline-flex", alignItems: "center", gap: 4, height: 20, padding: "0 8px 0 6px", borderRadius: 10, background: "var(--gold)", color: "var(--bg)", fontFamily: "var(--display)", fontWeight: 700, fontSize: 12.5, flexShrink: 0 },
+  packUnderR: { background: "#55555c", borderRadius: 0, fontSize: 14 },
+  packHidden: { display: "flex", alignItems: "center", gap: 12, minHeight: 52, padding: "4px 2px" },
+  packGroup: { flexShrink: 0 },
+  // Each top section on its own card, its name in the Settings color (Alex: it "looks like a big ominous list").
+  packCard: { marginTop: 5, padding: "0 12px", borderRadius: 14, background: "var(--surface)", border: "1px solid var(--line)", flexShrink: 0 },
+  packTopName: { fontSize: 18.5, color: "var(--gold)" },
+  packRole: { marginLeft: 9, fontFamily: "var(--body)", fontWeight: 500, fontSize: 14.5, color: "var(--dim)" },
+  packTotals: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, minHeight: 30 },
+  packLeftBtn: { display: "inline-flex", alignItems: "center", gap: 3, minHeight: 32, padding: "0 8px 0 12px", borderRadius: 16, border: "none", background: "var(--gold)", color: "var(--bg)", fontFamily: "var(--display)", fontWeight: 700, fontSize: 14.5, flexShrink: 0, cursor: "pointer" },
+  packPersonHead: { background: "var(--surface)", borderBottom: "1px solid var(--line)" },
+  packPersonName: { flex: 1, minWidth: 0, fontFamily: "var(--display)", fontWeight: 700, fontSize: 18.5, lineHeight: 1.3, color: "var(--gold)", overflowWrap: "anywhere" },
+  packHead: { display: "flex", alignItems: "stretch", minHeight: 40 },
+  packHeadBtn: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10, background: "none", border: "none", padding: "5px 2px 5px 0", textAlign: "left", cursor: "pointer", WebkitTapHighlightColor: "transparent" },
+  packGroupName: { fontFamily: "var(--display)", fontWeight: 700, fontSize: 16.5, lineHeight: 1.3, color: "var(--text)", overflowWrap: "anywhere" },
+  packNote: { display: "block", fontFamily: "var(--body)", fontSize: 13.5, lineHeight: 1.35, color: "var(--dim)" },
+  packCount: { fontFamily: "var(--mono)", fontSize: 13, color: "var(--dim)", flexShrink: 0 },
+  packCheckBtn: { width: 36, minHeight: 36, display: "flex", alignItems: "center", justifyContent: "flex-start", background: "none", border: "none", padding: 0, flexShrink: 0, cursor: "pointer", WebkitTapHighlightColor: "transparent" },
+  packCheckDash: { width: 10, height: 2.5, borderRadius: 2, background: "var(--gold)" },
+  packItem: { display: "flex", alignItems: "stretch", minHeight: 36 },
+  packItemIn: { paddingLeft: 36 },
+  packItemBody: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10, borderBottom: "1px solid var(--line)" },
+  packItemText: { fontSize: 16.5, lineHeight: 1.3, color: "var(--text)", padding: "5px 2px 5px 0", overflowWrap: "anywhere", cursor: "pointer", userSelect: "none", WebkitUserSelect: "none" },
+  packAddLine: { display: "flex", alignItems: "stretch", width: "100%", minHeight: 36, padding: "0 0 0 36px", background: "none", border: "none", textAlign: "left", cursor: "pointer", fontFamily: "var(--body)", WebkitTapHighlightColor: "transparent" },
+  packAddIcon: { width: 36, display: "flex", alignItems: "center", paddingLeft: 3, boxSizing: "border-box", flexShrink: 0 },
+  packAddBox: { margin: "0 0 0 72px", padding: "10px 0 12px", borderBottom: "1px solid var(--line)" },
+  packOnly: { fontFamily: "var(--body)", fontSize: 13, color: "var(--gold)", flexShrink: 0 },
+  plotBox: { flex: 1, minHeight: 0, overflow: "auto", overscrollBehavior: "contain", padding: 0 },
+  plotPage: { display: "block", width: "100%", background: "#fff", cursor: "zoom-in" },
+  bookRow: { padding: "7px 2px 8px", borderBottom: "1px solid var(--line)", cursor: "text" },
+  bookTop: { display: "flex", alignItems: "center", gap: 8, minHeight: 24, fontSize: 16.5, lineHeight: 1.3, color: "var(--text)", overflowWrap: "anywhere", userSelect: "none", WebkitUserSelect: "none" },
+  bookPick: { minWidth: 52, height: 36, padding: "0 12px", borderRadius: 18, border: "1.5px solid var(--line)", background: "none", color: "var(--text)", fontFamily: "var(--body)", fontWeight: 600, fontSize: 15, flexShrink: 0, cursor: "pointer", WebkitTapHighlightColor: "transparent" },
+  bookPickOn: { background: "var(--gold)", border: "1.5px solid var(--gold)", color: "var(--bg)" },
+  bookPickLast: { border: "1.5px dashed var(--gold)", color: "var(--gold)" },
+  bookAnswer: { display: "block", marginTop: 3, fontFamily: "var(--body)", fontSize: 16, lineHeight: 1.35, color: "var(--gold)", overflowWrap: "anywhere", whiteSpace: "pre-wrap" },
+  bookLast: { display: "flex", alignItems: "center", gap: 10, marginTop: 2, fontFamily: "var(--body)", fontSize: 13.5, color: "var(--dim)" },
+  bookStill: { background: "none", border: "none", padding: "8px 0 8px 12px", margin: "-4px 0 -8px", minHeight: 36, color: "var(--gold)", fontFamily: "var(--body)", fontWeight: 600, fontSize: 15, cursor: "pointer" },
+  packTextBtn: { display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", padding: "4px 0", color: "var(--gold)", fontFamily: "var(--display)", fontWeight: 600, fontSize: 15, flexShrink: 0, cursor: "pointer" },
   remRow: { position: "relative", overflow: "hidden" },
   remInner: { position: "relative", zIndex: 1, display: "flex", alignItems: "flex-start", gap: 12, padding: "10px 2px 0", background: "var(--bg)", touchAction: "pan-y", userSelect: "none", WebkitUserSelect: "none", WebkitTouchCallout: "none" },
   remCheck: { width: 22, height: 22, borderRadius: "50%", border: "1.5px solid var(--dim)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, marginTop: 1, cursor: "pointer", boxSizing: "border-box" },
