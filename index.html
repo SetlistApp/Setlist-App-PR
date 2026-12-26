@@ -30,7 +30,13 @@
   <script src="config.js"></script>
   <style>
     html, body { margin: 0; padding: 0; background: #121214; height: 100%; overflow: hidden; overscroll-behavior: none; }
-    #root { height: 100vh; height: 100dvh; overflow: hidden; }
+    /* 2.3.0.2: on iOS 26/27 the Home Screen app is sometimes laid out from the very top of the screen
+       instead of below the status bar; iOS then blurs whatever is up there (the search row, the tabs).
+       --safe-top is the status bar's height exactly then, and 0 when iOS already keeps the page below it. */
+    :root { --safe-top: env(safe-area-inset-top, 0px); }
+    #root { height: 100vh; height: 100dvh; overflow: hidden; box-sizing: border-box; padding-top: var(--safe-top); }
+    /* A solid bar behind the status bar: iOS draws no blur over a full-width, solid, fixed bar at the top. */
+    body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: var(--safe-top); background: #121214; pointer-events: none; }
     * { -webkit-tap-highlight-color: rgba(0,0,0,0); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
     input, textarea, [contenteditable] { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
   </style>
@@ -1146,7 +1152,7 @@ function nextRetryDelay(attempt) {
   const base = Math.min(RETRY_DELAY_MS * Math.pow(2, n), RETRY_MAX_DELAY_MS);
   return base + Math.floor(Math.random() * 2e3);
 }
-const APP_VERSION = "2.3.0.1";
+const APP_VERSION = "2.3.0.2";
 var _realtimeStatus = "not configured";
 function readRecoverablePatches(raw, now) {
   try {
@@ -7030,6 +7036,8 @@ function StagePlotPages({ pages, start, onClose }) {
       style: {
         ...styles.todoScreenOverlay,
         position: "fixed",
+        paddingTop: "var(--safe-top, 0px)",
+        // fixed, so #root's status bar space doesn't reach it
         zIndex: 60,
         // over the sheet it opened from
         touchAction: "pan-x pan-y",
@@ -13674,7 +13682,7 @@ const vars = {
   "--title": "'Oswald', sans-serif"
 };
 const rawStyles = {
-  root: { ...vars, height: "100dvh", overflow: "hidden", background: "var(--bg)", color: "var(--text)", fontFamily: "var(--body)", display: "flex", flexDirection: "column", position: "relative" },
+  root: { ...vars, height: "100%", overflow: "hidden", background: "var(--bg)", color: "var(--text)", fontFamily: "var(--body)", display: "flex", flexDirection: "column", position: "relative" },
   loadingWrap: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: 320 },
   header: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "18px 16px 10px" },
   marqueeWrap: { display: "flex", alignItems: "center", gap: 8 },
@@ -14194,7 +14202,7 @@ const rawStyles = {
   // progress) has no grab handle.
   modalCardFixed: { backgroundImage: "none" },
   modalBackdropDim: { background: "rgba(0,0,0,0.6)" },
-  modalBackdrop: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-end", zIndex: 50, paddingTop: 40, animation: "sheetFade 0.2s ease" },
+  modalBackdrop: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-end", zIndex: 50, paddingTop: "calc(40px + var(--safe-top, 0px))", animation: "sheetFade 0.2s ease" },
   modalCard: { background: "var(--surface)", backgroundImage: SHEET_GRABBER, backgroundRepeat: "no-repeat", backgroundPosition: "center 6px", border: "none", borderTop: "1px solid var(--line)", borderRadius: "14px 14px 0 0", padding: "22px 20px calc(20px + env(safe-area-inset-bottom))", width: "100%", maxWidth: 640, maxHeight: "100%", overflowY: "auto", boxSizing: "border-box", animation: "sheetUp 0.28s cubic-bezier(0.32, 0.72, 0, 1)" },
   modalTitle: { fontFamily: "var(--display)", fontWeight: 700, fontSize: 17, color: "var(--text)", marginBottom: 4 },
   modalSubtitle: { fontSize: 12.5, color: "var(--dim)", marginBottom: 14 },
